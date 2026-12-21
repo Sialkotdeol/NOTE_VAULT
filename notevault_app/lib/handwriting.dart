@@ -550,8 +550,9 @@ void paintPage(Canvas c, CanvasPage pg, HwEngine hw, {bool background = true}) {
   if (background) drawPageBackground(c, pg.bg);
   c.saveLayer(const Rect.fromLTWH(0, 0, pageW, pageH), Paint());
   for (final s in pg.strokes) {
-    if (s.t == 'hl')
+    if (s.t == 'hl') {
       drawStroke(c, s.p, s.w, hexColor(s.c), alpha: .45, hl: true);
+    }
   }
   c.restore();
   for (final s in pg.strokes) {
