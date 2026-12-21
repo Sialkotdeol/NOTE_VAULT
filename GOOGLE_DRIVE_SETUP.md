@@ -41,6 +41,13 @@ Sign in at <https://console.cloud.google.com> with the Google account whose Driv
 
 Google classes this permission as non-sensitive, so Google doesn't need to review the app.
 
+**Branding** (Google requires this before publishing)
+1. Open **Branding** and fill in:
+   - **Application home page:** `https://sialkotdeol.github.io/NOTE_VAULT/`
+   - **Application privacy policy link:** `https://sialkotdeol.github.io/NOTE_VAULT/privacy.html`
+   - **Authorized domains:** `sialkotdeol.github.io`
+2. Click **Save**.
+
 **Publish**
 1. Open **Audience** and click **Publish app**, then **Confirm**.
 2. If you skip this, the app stays in "Testing" and Google signs you out of the Windows app every 7 days.
