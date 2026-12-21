@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../exercise.dart';
+import '../fonts.dart';
 import '../handwriting.dart';
 import '../models.dart';
 import '../services.dart';
@@ -45,6 +46,9 @@ class CanvasEditor extends StatefulWidget {
   /// Text queued to be written on a newly created canvas (note id → text).
   static final pendingText = <String, String>{};
 
+  /// Text queued to be laid out as typed text boxes (note id → (text, font)).
+  static final pendingTyped = <String, (String, String)>{};
+
   @override
   State<CanvasEditor> createState() => _CanvasEditorState();
 }
@@ -80,6 +84,13 @@ class _CanvasEditorState extends State<CanvasEditor> {
   DateTime _lastTap = DateTime(0);
   String? _lastTapBlock;
 
+  // Typed text boxes: the one being edited in place, and the look of new ones.
+  String? editingId;
+  final edCtl = TextEditingController();
+  final edFocus = FocusNode();
+  final proto = HwBlock(id: '', text: '', x: 0, y: 0, size: 20, w: 0, lh: 0, seed: 0, font: 'sans', color: '#1d1d1f');
+  (int, Offset, Offset)? _tapStart; // finger tap with the Text tool: pointer, screen pos, page pos
+
   CanvasPage get pg => note.pages![page.clamp(0, note.pages!.length - 1)];
 
   @override
@@ -89,6 +100,8 @@ class _CanvasEditorState extends State<CanvasEditor> {
     CanvasEditor.exportRequest.addListener(_onExport);
     final pending = CanvasEditor.pendingText.remove(note.id);
     if (pending != null) WidgetsBinding.instance.addPostFrameCallback((_) => addText(pending));
+    final typed = CanvasEditor.pendingTyped.remove(note.id);
+    if (typed != null) WidgetsBinding.instance.addPostFrameCallback((_) => addTypedText(typed.$1, font: typed.$2));
   }
 
   @override
@@ -99,6 +112,8 @@ class _CanvasEditorState extends State<CanvasEditor> {
     hScroll.dispose();
     focus.dispose();
     hwText.dispose();
+    edCtl.dispose();
+    edFocus.dispose();
     super.dispose();
   }
 
@@ -127,6 +142,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
   }
 
   void undo() {
+    if (editingId != null) finishEditing();
     final h = _h;
     if (h.$1.isEmpty) return;
     h.$2.add(_snapOf());
@@ -136,6 +152,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
   }
 
   void redo() {
+    if (editingId != null) finishEditing();
     final h = _h;
     if (h.$2.isEmpty) return;
     h.$1.add(_snapOf());
@@ -163,7 +180,8 @@ class _CanvasEditorState extends State<CanvasEditor> {
     if (s is SelBlock) {
       final b = pg.blocks.where((x) => x.id == s.id).firstOrNull;
       if (b == null) return null;
-      return Rect.fromLTWH(b.x, b.y, max(b.w, 20), st.hw.layout(b).h);
+      final sz = blockSize(st.hw, b);
+      return Rect.fromLTWH(b.x, b.y, sz.width, sz.height);
     }
     if (s is SelStrokes) {
       if (s.strokes.isEmpty) return null;
@@ -183,8 +201,9 @@ class _CanvasEditorState extends State<CanvasEditor> {
   HwBlock? hitBlock(Offset p) {
     for (final b in pg.blocks.reversed) {
       if (b.typed) continue; // printed prompts stay put
-      final L = st.hw.layout(b);
-      if (p.dx >= b.x - 8 && p.dx <= b.x + max(b.w, L.w) + 8 && p.dy >= b.y - 8 && p.dy <= b.y + L.h + 8) return b;
+      final sz = blockSize(st.hw, b);
+      final w = b.isTextBox ? sz.width : max(b.w, st.hw.layout(b).w);
+      if (p.dx >= b.x - 8 && p.dx <= b.x + w + 8 && p.dy >= b.y - 8 && p.dy <= b.y + sz.height + 8) return b;
     }
     return null;
   }
@@ -244,8 +263,19 @@ class _CanvasEditorState extends State<CanvasEditor> {
     if (e.kind == PointerDeviceKind.stylus || e.kind == PointerDeviceKind.invertedStylus) {
       if (!penSeen) setState(() => penSeen = true);
     }
+    // Typing in a text box: taps inside it belong to the text field; a tap
+    // anywhere else finishes the edit.
+    if (editingId != null) {
+      final r = selBoxOf(editingId!);
+      if (r != null && r.inflate(10).contains(_pt(e))) return;
+      finishEditing();
+      if (tool == 'text') return;
+    }
     if (e.kind == PointerDeviceKind.touch) {
       touches[e.pointer] = e.position;
+      if (tool == 'text' && touches.length == 1 && _fingerScrolls) {
+        _tapStart = (e.pointer, e.position, _pt(e)); // a tap places a text box; a drag scrolls
+      }
       if (touches.length >= 2 || (_fingerScrolls && tool != 'select')) {
         if (cur != null || drag != null) {
           cur = null;
@@ -262,6 +292,12 @@ class _CanvasEditorState extends State<CanvasEditor> {
     activePointer = e.pointer;
     final p = _pt(e);
     final t = activeTool = _penTool(e) ?? tool;
+    if (t == 'text') {
+      activePointer = null;
+      activeTool = null;
+      textAt(p);
+      return;
+    }
     if (t == 'pen' || t == 'hl') {
       cur = Stroke(t: t, c: colors[t]!, w: widths[t]!, p: [p.dx, p.dy, _pressure(e)]);
       drag = {'mode': 'draw'};
@@ -291,7 +327,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
         final now = DateTime.now();
         if (_lastTapBlock == b.id && now.difference(_lastTap).inMilliseconds < 350) {
           _lastTapBlock = null;
-          editBlock(b);
+          b.isTextBox ? startEditing(b) : editBlock(b);
           return;
         }
         _lastTap = now;
@@ -312,6 +348,8 @@ class _CanvasEditorState extends State<CanvasEditor> {
 
   void onMove(PointerMoveEvent e) {
     if (panning && e.kind == PointerDeviceKind.touch) {
+      final ts = _tapStart;
+      if (ts != null && ts.$1 == e.pointer && (e.position - ts.$2).distance > 10) _tapStart = null;
       touches[e.pointer] = e.position;
       final n = max(1, touches.length);
       _panBy(e.delta / n.toDouble());
@@ -376,6 +414,11 @@ class _CanvasEditorState extends State<CanvasEditor> {
   void onUp(PointerEvent e) {
     if (e.kind == PointerDeviceKind.touch) {
       touches.remove(e.pointer);
+      final ts = _tapStart;
+      if (ts != null && ts.$1 == e.pointer) {
+        _tapStart = null;
+        if (e is PointerUpEvent && touches.isEmpty) textAt(ts.$3);
+      }
       if (panning) {
         if (touches.isEmpty) panning = false;
         return;
@@ -457,12 +500,14 @@ class _CanvasEditorState extends State<CanvasEditor> {
 
   // ------------------------------------------------------------ commands
   void setTool(String t) => setState(() {
+        if (editingId != null) finishEditing();
         tool = t;
         if (t != 'select') sel = null;
         overlay.value++;
       });
 
   void goPage(int i) {
+    if (editingId != null) finishEditing();
     setState(() {
       page = i.clamp(0, note.pages!.length - 1);
       sel = null;
@@ -472,6 +517,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
   }
 
   void addPage() {
+    if (editingId != null) finishEditing();
     note.pages!.insert(page + 1, CanvasPage(bg: pg.bg));
     page++;
     sel = null;
@@ -496,13 +542,133 @@ class _CanvasEditorState extends State<CanvasEditor> {
     changed();
   }
 
+  // ------------------------------------------------------------ typed text boxes
+  Rect? selBoxOf(String id) {
+    final b = pg.blocks.where((x) => x.id == id).firstOrNull;
+    if (b == null) return null;
+    final sz = blockSize(st.hw, b);
+    return Rect.fromLTWH(b.x, b.y, sz.width, sz.height);
+  }
+
+  HwBlock? get editing => editingId == null ? null : pg.blocks.where((x) => x.id == editingId).firstOrNull;
+
+  /// The text box that the format bar changes: the one being typed in, or the selected one.
+  HwBlock? get fmtTarget {
+    final e = editing;
+    if (e != null) return e;
+    final s = sel;
+    if (s is SelBlock) {
+      final b = pg.blocks.where((x) => x.id == s.id).firstOrNull;
+      if (b != null && b.isTextBox) return b;
+    }
+    return null;
+  }
+
+  /// Line spacing for a text box: whole ruled lines on ruled paper.
+  void fitLines(HwBlock b) {
+    final fs = b.size * fontScaleOf(b.font);
+    b.lh = pg.bg == 'ruled' ? ruleGap * max(1, (fs * 1.3 / ruleGap).ceil()) : fs * 1.35;
+  }
+
+  /// Text tool tap: edit the text there, or start a new box.
+  void textAt(Offset p) {
+    if (note.trashed) return;
+    final hit = hitBlock(p);
+    if (hit != null) {
+      hit.isTextBox ? startEditing(hit) : editBlock(hit);
+      return;
+    }
+    snap();
+    final ruled = pg.bg == 'ruled';
+    final x = ruled ? max(p.dx, ruleMargin + 12) : max(24.0, p.dx);
+    final b = proto.copy()
+      ..id = uid()
+      ..text = ''
+      ..x = x
+      ..y = p.dy
+      ..w = max(160.0, min(560.0, pageW - x - 50))
+      ..seed = Random().nextInt(1 << 31);
+    fitLines(b);
+    if (ruled) {
+      // Sit the first line on the ruled line just below the tap.
+      final base = ruleTop + max(0, ((p.dy - ruleTop) / ruleGap).ceil()) * ruleGap;
+      b.y = base - textBoxBaseline(b);
+    } else {
+      b.y = p.dy - b.lh * .5;
+    }
+    pg.blocks.add(b);
+    _beginEdit(b);
+  }
+
+  void startEditing(HwBlock b) {
+    if (note.trashed) return;
+    snap();
+    _beginEdit(b);
+  }
+
+  void _beginEdit(HwBlock b) {
+    setState(() {
+      editingId = b.id;
+      sel = null;
+      edCtl.text = b.text;
+      edCtl.selection = TextSelection.collapsed(offset: b.text.length);
+      proto
+        ..font = b.font
+        ..size = b.size
+        ..bold = b.bold
+        ..italic = b.italic
+        ..underline = b.underline
+        ..align = b.align
+        ..color = b.color;
+      version++;
+    });
+    overlay.value++;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) edFocus.requestFocus();
+    });
+  }
+
+  void finishEditing() {
+    final b = editing;
+    editingId = null;
+    if (b != null) {
+      b.text = edCtl.text.replaceAll('\r', '');
+      if (b.text.trim().isEmpty) {
+        pg.blocks.remove(b);
+        // An empty box that never had text is not worth an undo step.
+        final h = _h;
+        if (h.$1.isNotEmpty && !h.$1.last.blocks.any((x) => x.id == b.id)) h.$1.removeLast();
+        sel = null;
+      } else if (tool == 'select') {
+        sel = SelBlock(b.id);
+      }
+    }
+    edFocus.unfocus();
+    changed();
+  }
+
+  /// Applies a format change to the target text box (if any) and to new boxes.
+  void format(void Function(HwBlock b) f, {bool refit = false}) {
+    f(proto);
+    final b = fmtTarget;
+    if (b == null) {
+      setState(() {});
+      return;
+    }
+    if (editingId == null) snap();
+    f(b);
+    if (refit) fitLines(b);
+    changed();
+    if (editingId != null) edFocus.requestFocus();
+  }
+
   void selCmd(String c) {
     final s = sel;
     if (s is SelBlock) {
       final b = pg.blocks.where((x) => x.id == s.id).firstOrNull;
       if (b == null) return;
       if (c == 'edit') {
-        editBlock(b);
+        b.isTextBox ? startEditing(b) : editBlock(b);
         return;
       }
       snap();
@@ -539,17 +705,25 @@ class _CanvasEditorState extends State<CanvasEditor> {
     final text = TextEditingController(text: b.text);
     var size = b.size;
     String? color = b.color;
+    String? font = b.font;
     final ok = await showDialog<bool>(
       context: context,
       builder: (c) => StatefulBuilder(
         builder: (c, set) => AlertDialog(
-          title: const Text('Edit handwritten text'),
+          title: const Text('Edit text'),
           content: SizedBox(
             width: 460,
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               TextField(controller: text, maxLines: 7, minLines: 3, autofocus: true, decoration: const InputDecoration(labelText: 'Text')),
               const SizedBox(height: 12),
               Row(children: [const SizedBox(width: 60, child: Text('Size')), Expanded(child: Slider(value: size.clamp(8, 90), min: 8, max: 90, onChanged: (v) => set(() => size = v))), Text(size.round().toString())]),
+              const Text('Font'),
+              const SizedBox(height: 6),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                ChoiceChip(label: const Text('My handwriting (natural)'), selected: font == null, onSelected: (_) => set(() => font = null)),
+                for (final f in noteFonts.keys) ChoiceChip(label: fontLabel(f, size: 14), selected: font == f, onSelected: (_) => set(() => font = f)),
+              ]),
+              const SizedBox(height: 12),
               const Text('Ink colour'),
               const SizedBox(height: 6),
               Wrap(spacing: 6, children: [
@@ -565,12 +739,21 @@ class _CanvasEditorState extends State<CanvasEditor> {
     if (ok != true) return;
     snap();
     final f = size / b.size;
+    final wasFont = b.font;
     b
       ..text = text.text
       ..size = size
       ..lh = b.lh * f
       ..w = b.w * f
-      ..color = color;
+      ..color = color
+      ..font = font;
+    if (font != wasFont) {
+      if (font != null) {
+        fitLines(b);
+      } else {
+        b.lh = pg.bg == 'ruled' ? ruleGap : size * st.hw.profile.traits.lineHeight;
+      }
+    }
     if (b.text.trim().isEmpty) {
       pg.blocks.remove(b);
       sel = null;
@@ -584,7 +767,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
       y = max(y, s.box[3]);
     }
     for (final b in p.blocks) {
-      y = max(y, b.y + (b.typed ? b.lh : st.hw.layout(b).h));
+      y = max(y, b.y + blockSize(st.hw, b).height);
     }
     return y;
   }
@@ -642,6 +825,66 @@ class _CanvasEditorState extends State<CanvasEditor> {
     sel = lastId == null ? null : SelBlock(lastId);
     changed();
     toast(context, st.hw.profile.glyphCount > 0 ? 'Added in your handwriting' : 'Added — draw your letters in My Handwriting for a closer match');
+  }
+
+  /// Lays [text] out as typed text boxes, continuing onto new pages as needed.
+  void addTypedText(String text, {String font = 'sans'}) {
+    if (note.trashed) return;
+    text = text.replaceAll('\r', '').replaceAll('\t', '  ').trim();
+    if (text.isEmpty) return;
+    snap();
+    proto.font = font;
+    var remaining = text;
+    var guard = 0;
+    while (remaining.isNotEmpty && guard++ < 200) {
+      final ruled = pg.bg == 'ruled';
+      final x = ruled ? ruleMargin + 18 : 90.0;
+      final b = proto.copy()
+        ..id = uid()
+        ..text = remaining
+        ..x = x
+        ..w = pageW - x - 80
+        ..seed = 0;
+      fitLines(b);
+      final bottom = contentBottom(pg);
+      if (ruled) {
+        var base = ruleTop + ruleGap;
+        while (base - b.lh * .75 < bottom + 6) {
+          base += ruleGap;
+        }
+        b.y = base - textBoxBaseline(b);
+      } else {
+        b.y = max(90, bottom + (bottom > 0 ? b.lh * .5 : 0));
+      }
+      final avail = pageH - 70 - b.y;
+      final tp = textBoxPainter(b);
+      if (tp.height > avail) {
+        // Keep the lines that fit on this page; the rest go on the next one.
+        final lines = tp.computeLineMetrics();
+        var fit = 0;
+        for (final m in lines) {
+          if (m.baseline + m.descent > avail) break;
+          fit++;
+        }
+        if (fit == 0) {
+          if (pg.blocks.isEmpty && pg.strokes.isEmpty) fit = 1; // never loop on an empty page
+        }
+        if (fit > 0) {
+          final cut = tp.getLineBoundary(tp.getPositionForOffset(Offset(1, lines[fit].baseline - lines[fit].ascent + 1))).start;
+          b.text = remaining.substring(0, cut).trimRight();
+          remaining = remaining.substring(cut).replaceFirst(RegExp(r'^\s*\n'), '');
+          if (b.text.isNotEmpty) pg.blocks.add(b);
+        }
+        note.pages!.insert(page + 1, CanvasPage(bg: pg.bg));
+        page++;
+        continue;
+      }
+      pg.blocks.add(b);
+      remaining = '';
+    }
+    tool = 'select';
+    sel = null;
+    changed();
   }
 
   Future<void> exportPng() async {
@@ -732,6 +975,14 @@ class _CanvasEditorState extends State<CanvasEditor> {
 
   KeyEventResult _onKey(FocusNode n, KeyEvent e) {
     if (e is! KeyDownEvent) return KeyEventResult.ignored;
+    if (editingId != null) {
+      // Keys belong to the text box; Esc finishes it.
+      if (e.logicalKey == LogicalKeyboardKey.escape) {
+        finishEditing();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
     final mod = HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isMetaPressed;
     final shift = HardwareKeyboard.instance.isShiftPressed;
     final k = e.logicalKey;
@@ -744,7 +995,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
       return KeyEventResult.handled;
     }
     if (mod || HardwareKeyboard.instance.isAltPressed) return KeyEventResult.ignored;
-    final tools = {LogicalKeyboardKey.keyP: 'pen', LogicalKeyboardKey.keyH: 'hl', LogicalKeyboardKey.keyE: 'eraser', LogicalKeyboardKey.keyV: 'select'};
+    final tools = {LogicalKeyboardKey.keyP: 'pen', LogicalKeyboardKey.keyH: 'hl', LogicalKeyboardKey.keyE: 'eraser', LogicalKeyboardKey.keyV: 'select', LogicalKeyboardKey.keyT: 'text'};
     if (tools.containsKey(k)) {
       setTool(tools[k]!);
       return KeyEventResult.handled;
@@ -784,8 +1035,90 @@ class _CanvasEditorState extends State<CanvasEditor> {
     if (RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(h)) setState(() => colors[tool == 'hl' ? 'hl' : 'pen'] = h.toLowerCase());
   }
 
+  static const _sizes = [10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 40.0, 48.0, 64.0, 80.0];
+
+  /// Font, size, bold/italic/underline, alignment and colour for text boxes.
+  List<Widget> _formatBar(ColorScheme cs) {
+    final b = fmtTarget ?? proto;
+    final size = b.size.roundToDouble();
+    final sizes = {..._sizes, size}.toList()..sort();
+    return [
+      DropdownButton<String>(
+        value: b.font ?? 'sans',
+        isDense: true,
+        underline: const SizedBox(),
+        items: [for (final f in noteFonts.keys) DropdownMenuItem(value: f, child: fontLabel(f, size: 14))],
+        onChanged: (v) => format((x) => x.font = v, refit: true),
+      ),
+      const SizedBox(width: 8),
+      DropdownButton<double>(
+        value: size,
+        isDense: true,
+        underline: const SizedBox(),
+        items: [for (final v in sizes) DropdownMenuItem(value: v, child: Text('${v.round()}'))],
+        onChanged: (v) => format((x) => x.size = v!, refit: true),
+      ),
+      const SizedBox(width: 4),
+      TB(Icons.format_bold, 'Bold', () {
+        final v = !b.bold;
+        format((x) => x.bold = v);
+      }, on: b.bold),
+      TB(Icons.format_italic, 'Italic', () {
+        final v = !b.italic;
+        format((x) => x.italic = v);
+      }, on: b.italic),
+      TB(Icons.format_underlined, 'Underline', () {
+        final v = !b.underline;
+        format((x) => x.underline = v);
+      }, on: b.underline),
+      TB(Icons.format_align_left, 'Align left', () => format((x) => x.align = 'left'), on: b.align == 'left'),
+      TB(Icons.format_align_center, 'Centre', () => format((x) => x.align = 'center'), on: b.align == 'center'),
+      TB(Icons.format_align_right, 'Align right', () => format((x) => x.align = 'right'), on: b.align == 'right'),
+      const SizedBox(width: 4),
+      for (final h in penSwatches) _swatch(h, (b.color ?? '#1d1d1f') == h, () => format((x) => x.color = h)),
+      if (editingId != null) ...[
+        const SizedBox(width: 6),
+        FilledButton.tonal(onPressed: finishEditing, child: const Text('Done')),
+      ],
+    ];
+  }
+
+  Widget _inlineEditor(HwBlock b, ColorScheme cs) => Positioned(
+        left: b.x * scale,
+        top: b.y * scale,
+        width: max(20.0, b.w) * scale,
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(border: Border.all(color: cs.primary.withValues(alpha: .55))),
+          child: TextField(
+            controller: edCtl,
+            focusNode: edFocus,
+            maxLines: null,
+            keyboardType: TextInputType.multiline,
+            textAlign: textAlignOf(b.align),
+            style: textBoxStyle(b, scale: scale),
+            cursorColor: cs.primary,
+            decoration: InputDecoration(
+              isCollapsed: true,
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding: EdgeInsets.zero,
+              hintText: 'Type here…',
+              hintStyle: textBoxStyle(b, scale: scale).copyWith(color: cs.onSurface.withValues(alpha: .35)),
+            ),
+            onChanged: (v) {
+              b.text = v;
+              st.touch(note, notify: false);
+            },
+          ),
+        ),
+      );
+
   Widget _toolbar(ColorScheme cs) {
     final drawish = tool == 'pen' || tool == 'hl';
+    final textish = tool == 'text' || fmtTarget != null;
     final sw = tool == 'hl' ? hlSwatches : penSwatches;
     return Container(
       decoration: BoxDecoration(border: Border.symmetric(horizontal: BorderSide(color: cs.outlineVariant))),
@@ -797,12 +1130,14 @@ class _CanvasEditorState extends State<CanvasEditor> {
           TB(Icons.border_color_outlined, 'Highlighter (H)', () => setTool('hl'), on: tool == 'hl'),
           TB(Icons.auto_fix_normal_outlined, 'Eraser (E)', () => setTool('eraser'), on: tool == 'eraser'),
           TB(Icons.near_me_outlined, 'Select / move (V)', () => setTool('select'), on: tool == 'select'),
+          TB(Icons.text_fields, 'Type text (T)', () => setTool('text'), on: tool == 'text'),
           const SizedBox(width: 6),
-          if (drawish) ...[
+          if (textish) ..._formatBar(cs),
+          if (!textish && drawish) ...[
             for (final h in sw) _swatch(h, colors[tool] == h, () => setState(() => colors[tool] = h)),
             TB(Icons.palette_outlined, 'Custom colour', _customColor, size: 17),
           ],
-          if (tool != 'select')
+          if (!textish && tool != 'select')
             SizedBox(
               width: 110,
               child: Slider(value: widths[tool]!.clamp(1, tool == 'pen' ? 24 : 60), min: 1, max: tool == 'pen' ? 24 : 60, onChanged: (v) => setState(() => widths[tool] = v)),
@@ -912,7 +1247,7 @@ class _CanvasEditorState extends State<CanvasEditor> {
               Wrap(spacing: 6, runSpacing: 6, children: [OutlinedButton(onPressed: ocr, child: const Text('Read page → text')), OutlinedButton(onPressed: tidy, child: const Text('Tidy text'))]),
               if (aiNote.isNotEmpty) Hint(aiNote),
             ]),
-            const Hint('Select tool (V): drag a block to move it, the corner dot to resize, the side dot to rewrap, double-tap to edit. Drag on empty space to select strokes. Two fingers scroll; once a stylus is used, fingers only scroll.'),
+            const Hint('Text tool (T): tap the page to type, pick font, size and style in the toolbar. Select tool (V): drag a block to move it, the corner dot to resize, the side dot to rewrap, double-tap to edit. Drag on empty space to select strokes. Two fingers scroll; once a stylus is used, fingers only scroll.'),
           ]),
         ),
       ])),
@@ -946,19 +1281,20 @@ class _CanvasEditorState extends State<CanvasEditor> {
             }
           },
           child: MouseRegion(
-            cursor: tool == 'select' ? SystemMouseCursors.basic : SystemMouseCursors.precise,
+            cursor: tool == 'select' ? SystemMouseCursors.basic : (tool == 'text' ? SystemMouseCursors.text : SystemMouseCursors.precise),
             child: Stack(clipBehavior: Clip.none, children: [
               Positioned.fill(
                 child: DecoratedBox(
                   decoration: BoxDecoration(borderRadius: BorderRadius.circular(3), boxShadow: const [BoxShadow(color: Color(0x22000000), blurRadius: 14, offset: Offset(0, 2))]),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(3),
-                    child: RepaintBoundary(child: CustomPaint(painter: _PagePainter(pg, st.hw, version, scale, st.hw.version))),
+                    child: RepaintBoundary(child: CustomPaint(painter: _PagePainter(pg, st.hw, version, scale, st.hw.version, editingId))),
                   ),
                 ),
               ),
               Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: _OverlayPainter(this)))),
-              if (tool == 'select') _selBar(),
+              if (tool == 'select' || (tool == 'text' && sel != null)) _selBar(),
+              if (editing != null) _inlineEditor(editing!, cs),
             ]),
           ),
         ),
@@ -1033,15 +1369,16 @@ class _PagePainter extends CustomPainter {
   final HwEngine hw;
   final int version, hwVersion;
   final double scale;
-  _PagePainter(this.page, this.hw, this.version, this.scale, this.hwVersion);
+  final String? skipId;
+  _PagePainter(this.page, this.hw, this.version, this.scale, this.hwVersion, this.skipId);
   @override
   void paint(Canvas canvas, Size size) {
     canvas.scale(scale);
-    paintPage(canvas, page, hw);
+    paintPage(canvas, page, hw, skipId: skipId);
   }
 
   @override
-  bool shouldRepaint(_PagePainter o) => o.version != version || o.scale != scale || o.page != page || o.hwVersion != hwVersion;
+  bool shouldRepaint(_PagePainter o) => o.version != version || o.scale != scale || o.page != page || o.hwVersion != hwVersion || o.skipId != skipId;
 }
 
 class _OverlayPainter extends CustomPainter {

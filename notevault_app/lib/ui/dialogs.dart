@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../fonts.dart';
 import '../gdrive.dart';
 import '../exercise.dart';
 import '../markdown.dart';
@@ -299,8 +300,23 @@ Future<void> showSettings(BuildContext context) {
               })),
         ]),
         Row(children: [
-          const SizedBox(width: 130, child: Text('Editor font size')),
-          DropdownButton<double>(value: s.fontSize, items: [for (final v in [13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0]) DropdownMenuItem(value: v, child: Text('${v.round()}'))], onChanged: (v) => set(() {
+          const SizedBox(width: 130, child: Text('App font')),
+          DropdownButton<String>(value: s.appFont, items: [for (final f in noteFonts.keys) DropdownMenuItem(value: f, child: fontLabel(f))], onChanged: (v) => set(() {
+                s.appFont = v!;
+                save();
+              })),
+        ]),
+        Row(children: [
+          const SizedBox(width: 130, child: Text('Note font')),
+          DropdownButton<String>(value: s.noteFont, items: [for (final f in noteFonts.keys) DropdownMenuItem(value: f, child: fontLabel(f))], onChanged: (v) => set(() {
+                s.noteFont = v!;
+                save();
+              })),
+        ]),
+        const Hint('Each note can also have its own font: Aa in the note toolbar. On canvas pages, use the T (Text) tool.'),
+        Row(children: [
+          const SizedBox(width: 130, child: Text('Note text size')),
+          DropdownButton<double>(value: s.fontSize, items: [for (final v in ({13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0, 24.0, 28.0, s.fontSize}.toList()..sort())) DropdownMenuItem(value: v, child: Text('${v.round()}'))], onChanged: (v) => set(() {
                 s.fontSize = v!;
                 save();
               })),

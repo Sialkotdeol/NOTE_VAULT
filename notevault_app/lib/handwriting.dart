@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'fonts.dart';
 import 'models.dart';
 
 /// Glyph cell geometry (100×100 units).
@@ -546,7 +547,58 @@ void drawPageBackground(Canvas c, String bg) {
   }
 }
 
-void paintPage(Canvas c, CanvasPage pg, HwEngine hw, {bool background = true}) {
+// ---------------------------------------------------------------- typed text boxes
+TextAlign textAlignOf(String a) => switch (a) { 'center' => TextAlign.center, 'right' => TextAlign.right, _ => TextAlign.left };
+
+/// Style of a typed text box; [scale] maps page units to screen pixels.
+TextStyle textBoxStyle(HwBlock b, {double scale = 1}) {
+  final fs = b.size * fontScaleOf(b.font);
+  return fontStyleOf(b.font).copyWith(
+    fontSize: fs * scale,
+    height: b.lh / fs,
+    color: hexColor(b.color ?? '#1d1d1f'),
+    fontWeight: b.bold ? FontWeight.w700 : FontWeight.w400,
+    fontStyle: b.italic ? FontStyle.italic : FontStyle.normal,
+    decoration: b.underline ? TextDecoration.underline : TextDecoration.none,
+  );
+}
+
+final _tbCache = <String, TextPainter>{};
+TextPainter textBoxPainter(HwBlock b) {
+  final key = '${b.text}\u0001${b.font}\u0001${b.size}\u0001${b.w}\u0001${b.lh}\u0001${b.bold}${b.italic}${b.underline}${b.align}\u0001${b.color}';
+  final hit = _tbCache[key];
+  if (hit != null) return hit;
+  if (_tbCache.length > 300) {
+    for (final t in _tbCache.values) {
+      t.dispose();
+    }
+    _tbCache.clear();
+  }
+  final w = max(20.0, b.w);
+  return _tbCache[key] = TextPainter(
+    text: TextSpan(text: b.text.isEmpty ? ' ' : b.text, style: textBoxStyle(b)),
+    textDirection: TextDirection.ltr,
+    textAlign: textAlignOf(b.align),
+  )..layout(minWidth: w, maxWidth: w);
+}
+
+void paintTextBox(Canvas c, HwBlock b) => textBoxPainter(b).paint(c, Offset(b.x, b.y));
+
+/// Distance from a text box's top to its first baseline (for lining up with rules).
+double textBoxBaseline(HwBlock b) => textBoxPainter(b).computeDistanceToActualBaseline(TextBaseline.alphabetic);
+
+/// The area a block covers on the page, whatever kind it is.
+Size blockSize(HwEngine hw, HwBlock b) {
+  if (b.typed) return Size(b.w, b.lh);
+  if (b.isTextBox) {
+    final tp = textBoxPainter(b);
+    return Size(max(20, b.w), max(tp.height, b.lh));
+  }
+  final L = hw.layout(b);
+  return Size(max(b.w, 20), L.h);
+}
+
+void paintPage(Canvas c, CanvasPage pg, HwEngine hw, {bool background = true, String? skipId}) {
   if (background) drawPageBackground(c, pg.bg);
   c.saveLayer(const Rect.fromLTWH(0, 0, pageW, pageH), Paint());
   for (final s in pg.strokes) {
@@ -559,7 +611,14 @@ void paintPage(Canvas c, CanvasPage pg, HwEngine hw, {bool background = true}) {
     if (s.t != 'hl') drawStroke(c, s.p, s.w, hexColor(s.c));
   }
   for (final b in pg.blocks) {
-    b.typed ? paintTyped(c, b) : hw.paint(c, b);
+    if (b.id == skipId) continue; // being edited on screen
+    if (b.typed) {
+      paintTyped(c, b);
+    } else if (b.isTextBox) {
+      paintTextBox(c, b);
+    } else {
+      hw.paint(c, b);
+    }
   }
 }
 

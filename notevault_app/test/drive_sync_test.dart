@@ -76,7 +76,7 @@ void main() {
     await phone.autoSync();
     await laptop.autoSync();
     await phone.autoSync();
-    final titles = (AppState s) => s.notes.values.where((n) => !n.welcome).map((n) => n.title).toSet();
+    Set<String> titles(AppState s) => s.notes.values.where((n) => !n.welcome).map((n) => n.title).toSet();
     expect(titles(phone), {'Groceries', 'From phone', 'From laptop'});
     expect(titles(laptop), titles(phone));
 

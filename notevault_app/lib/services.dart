@@ -503,6 +503,29 @@ Future<Uint8List> pageToPng(CanvasPage pg, HwEngine hw, double scale) async {
 }
 
 
+/// Just the drawings of a page (no text), cropped to what was drawn, on white.
+Future<Uint8List?> drawingPng(CanvasPage pg, HwEngine hw, {double scale = 1.5}) async {
+  if (pg.strokes.isEmpty) return null;
+  double x0 = double.infinity, y0 = double.infinity, x1 = -double.infinity, y1 = -double.infinity;
+  for (final k in pg.strokes) {
+    final b = k.box;
+    x0 = min(x0, b[0]);
+    y0 = min(y0, b[1]);
+    x1 = max(x1, b[2]);
+    y1 = max(y1, b[3]);
+  }
+  final r = ui.Rect.fromLTRB(max(0, x0 - 16), max(0, y0 - 16), min(pageW, x1 + 16), min(pageH, y1 + 16));
+  if (r.width < 2 || r.height < 2) return null;
+  final rec = ui.PictureRecorder();
+  final c = ui.Canvas(rec);
+  c.scale(scale);
+  c.translate(-r.left, -r.top);
+  c.drawRect(r, ui.Paint()..color = const ui.Color(0xFFFFFFFF));
+  paintPage(c, CanvasPage(bg: 'plain', strokes: pg.strokes), hw, background: false);
+  final img = await rec.endRecording().toImage((r.width * scale).round(), (r.height * scale).round());
+  return (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+}
+
 Future<Uint8List> canvasToPdf(List<CanvasPage> pages, HwEngine hw) async {
   final doc = pw.Document();
   for (final pg in pages) {

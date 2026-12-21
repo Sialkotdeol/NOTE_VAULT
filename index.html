@@ -954,6 +954,43 @@ const HAND_FONTS = `'My Handwriting Script','Segoe Print','Bradley Hand','Ink Fr
 const HAND_FONT_SLANT = 9.6;   // the font's own slant (deg): the profile's slant is applied relative to it
 const HAND_FONT_SCALE = 1.9;   // font size per unit of text size
 const handFontWeight = pw => pw > 3.4 ? 700 : pw < 1.6 ? 300 : 400;
+
+/* Typed text boxes made with the app's Text tool: plain fonts, not stroke handwriting. */
+const TB_FONTS = { sans: "system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Arial, sans-serif", serif: "Georgia, 'Noto Serif', 'Times New Roman', serif", mono: "Menlo, Consolas, 'Courier New', monospace", hand: "'My Handwriting Script', cursive", caveat: "Caveat, 'Bradley Hand', 'Comic Sans MS', cursive" };
+const TB_SCALE = { hand: 1.5, caveat: 1.25 };
+const isTextBox = b => !!b.font && !b.typed;
+const _tbCtx = document.createElement('canvas').getContext('2d');
+function tbLayout(ctx, b) {
+  const fs = b.size * (TB_SCALE[b.font] || 1), w = Math.max(20, b.w), lines = [];
+  ctx.font = `${b.italic ? 'italic ' : ''}${b.bold ? 700 : 400} ${fs}px ${TB_FONTS[b.font] || TB_FONTS.sans}`;
+  for (const para of String(b.text || '').split('\n')) {
+    let cur = '';
+    for (const word of para.split(/(\s+)/)) {
+      const t = cur + word;
+      if (cur.trim() && ctx.measureText(t.trimEnd()).width > w) { lines.push(cur.trimEnd()); cur = word.trimStart(); } else cur = t;
+    }
+    lines.push(cur);
+  }
+  return { fs, w, lines, h: Math.max(lines.length * b.lh, b.lh) };
+}
+function drawTextBox(ctx, b) {
+  ctx.save();
+  const L = tbLayout(ctx, b), m = ctx.measureText('Hg');
+  const asc = m.fontBoundingBoxAscent || L.fs * 0.8, des = m.fontBoundingBoxDescent || L.fs * 0.2;
+  const off = asc * b.lh / (asc + des);   // where Flutter puts the baseline inside each line
+  ctx.fillStyle = ctx.strokeStyle = b.color || '#1d1d1f'; ctx.textBaseline = 'alphabetic';
+  L.lines.forEach((ln, i) => {
+    const lw = ctx.measureText(ln).width;
+    const x = b.x + (b.align === 'center' ? (L.w - lw) / 2 : b.align === 'right' ? L.w - lw : 0), y = b.y + i * b.lh + off;
+    ctx.fillText(ln, x, y);
+    if (b.underline && lw) { ctx.lineWidth = Math.max(1, L.fs / 16); ctx.beginPath(); ctx.moveTo(x, y + L.fs * 0.12); ctx.lineTo(x + lw, y + L.fs * 0.12); ctx.stroke(); }
+  });
+  ctx.restore();
+  return { w: L.w, h: L.h };
+}
+/* Size of any block on the page. */
+const blockBox = b => isTextBox(b) ? tbLayout(_tbCtx, b) : HW.layout(b);
+
 const HW = {
   profile: null, version: 1, cache: new Map(),
   defaults() { return { traits: { width: 2.4, slant: 6, spacing: 0.14, wordSpacing: 0.75, wobble: 0.35, sizeVar: 0.07, color: '#1b2a6b', lineHeight: 2.7 }, glyphs: {}, glyphSlant: 0 }; },
@@ -1193,7 +1230,7 @@ const CV = {
     this.drawBg(ctx, pg.bg);
     for (const s of pg.strokes) if (s.t === 'hl') { ctx.save(); ctx.globalCompositeOperation = 'multiply'; drawStroke(ctx, s.p, s.w, s.c, .45, true); ctx.restore(); }
     for (const s of pg.strokes) if (s.t !== 'hl') drawStroke(ctx, s.p, s.w, s.c);
-    for (const b of pg.blocks) { const L = HW.draw(ctx, b); b._h = L.h; }
+    for (const b of pg.blocks) { const L = isTextBox(b) ? drawTextBox(ctx, b) : HW.draw(ctx, b); b._h = L.h; }
   },
   render() {
     if (!this.note) return;
@@ -1221,7 +1258,7 @@ const CV = {
   },
   selBox() {
     const s = this.sel; if (!s) return null;
-    if (s.type === 'block') { const b = this.pg.blocks.find(x => x.id === s.id); if (!b) return null; const L = HW.layout(b); return { x: b.x, y: b.y, w: Math.max(b.w, 20), h: L.h }; }
+    if (s.type === 'block') { const b = this.pg.blocks.find(x => x.id === s.id); if (!b) return null; const L = blockBox(b); return { x: b.x, y: b.y, w: Math.max(b.w, 20), h: L.h }; }
     const arr = [...s.strokes]; if (!arr.length) return null;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const st of arr) { const b = strokeBox(st); x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]); }
@@ -1253,7 +1290,7 @@ const CV = {
     await persistNote(n); setSaved('Saved'); renderList();
   },
   /* ---------- hit tests ---------- */
-  hitBlock(p) { for (let i = this.pg.blocks.length - 1; i >= 0; i--) { const b = this.pg.blocks[i]; const L = HW.layout(b); if (p.x >= b.x - 8 && p.x <= b.x + Math.max(b.w, L.w) + 8 && p.y >= b.y - 8 && p.y <= b.y + L.h + 8) return b; } return null; },
+  hitBlock(p) { for (let i = this.pg.blocks.length - 1; i >= 0; i--) { const b = this.pg.blocks[i]; const L = blockBox(b); if (p.x >= b.x - 8 && p.x <= b.x + Math.max(b.w, L.w) + 8 && p.y >= b.y - 8 && p.y <= b.y + L.h + 8) return b; } return null; },
   hitHandle(p) {
     if (this.sel?.type !== 'block') return null; const bb = this.selBox(); if (!bb) return null; const r = 16 / this.scale;
     if (Math.hypot(p.x - (bb.x + bb.w + 6), p.y - (bb.y + bb.h + 6)) < r) return 'scale';
@@ -1397,7 +1434,7 @@ const CV = {
   },
   contentBottom(pg) {
     let y = 0; for (const s of pg.strokes) y = Math.max(y, strokeBox(s)[3]);
-    for (const b of pg.blocks) y = Math.max(y, b.y + HW.layout(b).h);
+    for (const b of pg.blocks) y = Math.max(y, b.y + blockBox(b).h);
     return y;
   },
   addText(text) {

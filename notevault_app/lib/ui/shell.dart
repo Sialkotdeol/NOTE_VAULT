@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../markdown.dart';
+import '../fonts.dart';
 import '../models.dart';
 import '../state.dart';
 import 'canvas_editor.dart';
@@ -464,6 +466,10 @@ class _EditorPaneState extends State<EditorPane> {
         CanvasEditor.exportRequest.value = a;
       case 'hand':
         await writeNoteOnCanvas(context, n);
+      case 'totyped':
+        await switchToTyped(context, n);
+      case 'tocanvas':
+        await switchToCanvas(context, n);
       case 'dup':
         await st.duplicate(n);
       case 'zen':
@@ -516,9 +522,11 @@ class _EditorPaneState extends State<EditorPane> {
             onSelected: (a) => _more(st, a),
             itemBuilder: (_) => [
               if (n.isCanvas) ...[
+                const PopupMenuItem(value: 'totyped', child: ListTile(leading: Icon(Icons.keyboard_outlined), title: Text('Switch to typed note'))),
                 const PopupMenuItem(value: 'png', child: ListTile(leading: Icon(Icons.image_outlined), title: Text('Export page as PNG'))),
                 const PopupMenuItem(value: 'pdf', child: ListTile(leading: Icon(Icons.picture_as_pdf_outlined), title: Text('Export all pages as PDF'))),
               ] else ...[
+                const PopupMenuItem(value: 'tocanvas', child: ListTile(leading: Icon(Icons.draw_outlined), title: Text('Switch to canvas (pen) note'))),
                 const PopupMenuItem(value: 'md', child: ListTile(leading: Icon(Icons.download_outlined), title: Text('Export as Markdown (.md)'))),
                 const PopupMenuItem(value: 'txt', child: ListTile(leading: Icon(Icons.download_outlined), title: Text('Export as text (.txt)'))),
                 const PopupMenuItem(value: 'hand', child: ListTile(leading: Icon(Icons.gesture), title: Text('Write on a canvas in my handwriting'))),
@@ -628,6 +636,90 @@ String markdownToPlain(String s) => s
     .replaceAllMapped(RegExp(r'(^|\W)[*_]([^*_]+)[*_]'), (m) => '${m[1]}${m[2]}')
     .replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), '[image]')
     .replaceAllMapped(RegExp(r'\[([^\]]+)\]\(([^)]+)\)'), (m) => '${m[1]} (${m[2]})');
+
+/// Canvas → typed note, after asking whether to keep the handwritten version.
+Future<void> switchToTyped(BuildContext context, Note n) async {
+  final st = AppScope.read(context);
+  var keep = true;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (c, set) => AlertDialog(
+        title: const Text('Switch to a typed note?'),
+        content: SizedBox(
+          width: 440,
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('All text on the pages becomes normal typed text you can edit with the keyboard. Drawings are kept as pictures in the note.'),
+            const SizedBox(height: 8),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: keep,
+              onChanged: (v) => set(() => keep = v!),
+              title: const Text('Also keep the pen version as a separate note'),
+            ),
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Switch'))],
+      ),
+    ),
+  );
+  if (ok != true) return;
+  if (keep) await st.keepCopy(n, 'pen version');
+  await st.canvasToTyped(n);
+  if (context.mounted) toast(context, keep ? 'Switched to typed · pen version kept as a copy' : 'Switched to a typed note');
+}
+
+/// Typed note → canvas: the text goes on the pages as typed text boxes (in a
+/// chosen font) or in the user's handwriting.
+Future<void> switchToCanvas(BuildContext context, Note n) async {
+  final st = AppScope.read(context);
+  var keep = true;
+  var how = 'typed';
+  var font = n.font ?? st.settings.noteFont;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (c, set) => AlertDialog(
+        title: const Text('Switch to a canvas (pen) note?'),
+        content: SizedBox(
+          width: 460,
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('The note becomes pages you can write and draw on. Its text is placed on the pages:'),
+            RadioGroup<String>(
+              groupValue: how,
+              onChanged: (v) => set(() => how = v!),
+              child: const Column(children: [
+                RadioListTile(contentPadding: EdgeInsets.zero, value: 'typed', title: Text('As typed text'), subtitle: Text('Editable text boxes; change font and size any time')),
+                RadioListTile(contentPadding: EdgeInsets.zero, value: 'hand', title: Text('In my handwriting')),
+              ]),
+            ),
+            if (how == 'typed')
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                for (final f in noteFonts.keys) ChoiceChip(label: fontLabel(f, size: 14), selected: font == f, onSelected: (_) => set(() => font = f)),
+              ]),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: keep,
+              onChanged: (v) => set(() => keep = v!),
+              title: const Text('Also keep the typed version as a separate note'),
+            ),
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Switch'))],
+      ),
+    ),
+  );
+  if (ok != true) return;
+  if (keep) await st.keepCopy(n, 'typed version');
+  // Queue the text before the switch, so the canvas finds it when it opens.
+  final text = (n.title.isNotEmpty ? '${n.title}\n\n' : '') + markdownForCanvas(n.content);
+  if (how == 'hand') {
+    CanvasEditor.pendingText[n.id] = text;
+  } else {
+    CanvasEditor.pendingTyped[n.id] = (text, font);
+  }
+  await st.typedToCanvas(n);
+}
 
 Future<void> writeNoteOnCanvas(BuildContext context, Note n) async {
   final st = AppScope.read(context);

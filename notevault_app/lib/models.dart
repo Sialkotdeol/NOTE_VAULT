@@ -82,7 +82,12 @@ class HwBlock {
   int seed;
   String? color;
   bool typed; // printed text (e.g. exercise prompts), not handwriting
-  HwBlock({required this.id, required this.text, required this.x, required this.y, required this.size, required this.w, required this.lh, required this.seed, this.color, this.typed = false});
+  /// Set for a typed text box (see fonts.dart); null = written by the handwriting engine.
+  String? font;
+  bool bold, italic, underline;
+  String align; // left | center | right
+  HwBlock({required this.id, required this.text, required this.x, required this.y, required this.size, required this.w, required this.lh, required this.seed, this.color, this.typed = false, this.font, this.bold = false, this.italic = false, this.underline = false, this.align = 'left'});
+  bool get isTextBox => font != null && !typed;
   factory HwBlock.fromJson(Map<String, dynamic> j) => HwBlock(
         id: j['id'] ?? uid(),
         text: j['text'] ?? '',
@@ -94,9 +99,17 @@ class HwBlock {
         seed: _i(j['seed'], 1),
         color: j['color'],
         typed: j['typed'] == true,
+        font: j['font'],
+        bold: j['bold'] == true,
+        italic: j['italic'] == true,
+        underline: j['underline'] == true,
+        align: j['align'] ?? 'left',
       );
-  Map<String, dynamic> toJson() => {'id': id, 'text': text, 'x': x, 'y': y, 'size': size, 'w': w, 'lh': lh, 'seed': seed, 'color': color, if (typed) 'typed': true};
-  HwBlock copy() => HwBlock(id: id, text: text, x: x, y: y, size: size, w: w, lh: lh, seed: seed, color: color, typed: typed);
+  Map<String, dynamic> toJson() => {
+        'id': id, 'text': text, 'x': x, 'y': y, 'size': size, 'w': w, 'lh': lh, 'seed': seed, 'color': color, if (typed) 'typed': true,
+        if (font != null) 'font': font, if (bold) 'bold': true, if (italic) 'italic': true, if (underline) 'underline': true, if (align != 'left') 'align': align,
+      };
+  HwBlock copy() => HwBlock(id: id, text: text, x: x, y: y, size: size, w: w, lh: lh, seed: seed, color: color, typed: typed, font: font, bold: bold, italic: italic, underline: underline, align: align);
 }
 
 class CanvasPage {
@@ -124,6 +137,7 @@ class Note {
   bool pinned, favorite, trashed, welcome;
   int createdAt, updatedAt;
   List<CanvasPage>? pages;
+  String? font; // typed notes: font id (fonts.dart); null = the default from Settings
 
   Note({
     required this.id,
@@ -139,6 +153,7 @@ class Note {
     int? createdAt,
     int? updatedAt,
     this.pages,
+    this.font,
   })  : tags = tags ?? [],
         createdAt = createdAt ?? nowMs(),
         updatedAt = updatedAt ?? nowMs() {
@@ -163,6 +178,7 @@ class Note {
       createdAt: _i(j['createdAt'], nowMs()),
       updatedAt: _i(j['updatedAt'], nowMs()),
       pages: cv is Map ? ((cv['pages'] as List?) ?? []).map((e) => CanvasPage.fromJson(Map<String, dynamic>.from(e))).toList() : null,
+      font: j['font'],
     );
   }
   Map<String, dynamic> toJson() => {
@@ -179,6 +195,7 @@ class Note {
         'createdAt': createdAt,
         'updatedAt': updatedAt,
         if (isCanvas) 'canvas': {'pages': pages!.map((p) => p.toJson()).toList()},
+        if (font != null) 'font': font,
       };
 
   static final _tagRe = RegExp(r'(^|\s)#([\p{L}\p{N}_\-/]{1,40})', unicode: true);
@@ -377,9 +394,12 @@ class Settings {
   bool fingerDraw;
   String penButton; // stylus barrel button while held: eraser | hl | select | off
   String sort; // updated | created | title
+  String noteFont; // default font of typed notes (fonts.dart)
+  String appFont; // font of the app's own interface
+  double lineHeight; // typed notes: 1.35 compact | 1.65 normal | 2.0 relaxed
   AiSettings ai;
   SyncSettings sync;
-  Settings({this.theme = 'system', this.editorMode = 'split', this.fontSize = 16, this.fingerDraw = true, this.penButton = 'eraser', this.sort = 'updated', AiSettings? ai, SyncSettings? sync})
+  Settings({this.theme = 'system', this.editorMode = 'split', this.fontSize = 16, this.fingerDraw = true, this.penButton = 'eraser', this.sort = 'updated', this.noteFont = 'sans', this.appFont = 'sans', this.lineHeight = 1.65, AiSettings? ai, SyncSettings? sync})
       : ai = ai ?? AiSettings(),
         sync = sync ?? SyncSettings();
   factory Settings.fromJson(Map<String, dynamic>? j) {
@@ -391,11 +411,14 @@ class Settings {
       fingerDraw: j['fingerDraw'] != false,
       penButton: j['penButton'] ?? 'eraser',
       sort: j['sort'] ?? 'updated',
+      noteFont: j['noteFont'] ?? 'sans',
+      appFont: j['appFont'] ?? 'sans',
+      lineHeight: _d(j['lineHeight'], 1.65),
       ai: AiSettings.fromJson(Map<String, dynamic>.from(j['ai'] ?? {})),
       sync: SyncSettings.fromJson(Map<String, dynamic>.from(j['sync'] ?? {})),
     );
   }
-  Map<String, dynamic> toJson() => {'theme': theme, 'editorMode': editorMode, 'fontSize': fontSize, 'fingerDraw': fingerDraw, 'penButton': penButton, 'sort': sort, 'ai': ai.toJson(), 'sync': sync.toJson()};
+  Map<String, dynamic> toJson() => {'theme': theme, 'editorMode': editorMode, 'fontSize': fontSize, 'fingerDraw': fingerDraw, 'penButton': penButton, 'sort': sort, 'noteFont': noteFont, 'appFont': appFont, 'lineHeight': lineHeight, 'ai': ai.toJson(), 'sync': sync.toJson()};
 }
 
 /// Image attachment referenced from markdown as `![alt](att:ID)`.

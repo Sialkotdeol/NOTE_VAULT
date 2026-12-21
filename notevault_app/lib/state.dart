@@ -1,11 +1,13 @@
 // App state: notes, folders, settings, persistence, backup/merge, cloud sync.
 import 'dart:async';
+import 'dart:math';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'handwriting.dart';
+import 'markdown.dart';
 import 'exercise.dart';
 import 'gdrive.dart';
 import 'models.dart';
@@ -246,6 +248,59 @@ class AppState extends ChangeNotifier {
     await store.saveNote(d.toJson());
     await open(d.id);
     return d;
+  }
+
+  /// Saves an untouched copy of [n] (not opened), e.g. before switching its type.
+  Future<Note> keepCopy(Note n, String label) async {
+    await flush();
+    final d = n.clone()
+      ..id = uid()
+      ..title = '${n.displayTitle} ($label)'
+      ..pinned = false
+      ..createdAt = nowMs()
+      ..updatedAt = nowMs();
+    notes[d.id] = d;
+    await store.saveNote(d.toJson());
+    notifyListeners();
+    return d;
+  }
+
+  /// Canvas → typed note, in place: the text on each page becomes typed text
+  /// in reading order, and drawings become pictures where they were.
+  Future<void> canvasToTyped(Note n) async {
+    if (!n.isCanvas) return;
+    await flush();
+    final parts = <String>[];
+    for (var i = 0; i < n.pages!.length; i++) {
+      final pg = n.pages![i];
+      final items = <(double, String)>[for (final b in pg.blocks) if (b.text.trim().isNotEmpty) (b.y, b.text.trim())];
+      final png = await drawingPng(pg, hw);
+      if (png != null) {
+        final id = await storeAttachment(png, 'drawing-page-${i + 1}.png', 'image/png');
+        items.add((pg.strokes.map((k) => k.box[1]).reduce(min), '![Drawing](att:$id)'));
+      }
+      items.sort((a, b) => a.$1.compareTo(b.$1));
+      if (items.isNotEmpty) parts.add(items.map((e) => e.$2).join('\n\n'));
+    }
+    n
+      ..type = 'md'
+      ..content = parts.isEmpty ? '' : '${parts.join('\n\n---\n\n')}\n'
+      ..pages = null;
+    await saveNow(n);
+  }
+
+  /// Typed note → canvas, in place. Returns the note's text with the Markdown
+  /// marks removed, for the canvas to lay out (typed or handwritten).
+  Future<String> typedToCanvas(Note n) async {
+    if (n.isCanvas) return '';
+    await flush();
+    final text = markdownForCanvas(n.content);
+    n
+      ..type = 'canvas'
+      ..content = ''
+      ..pages = [CanvasPage()];
+    await saveNow(n);
+    return (n.title.isNotEmpty ? '${n.title}\n\n' : '') + text;
   }
 
   Future<Folder> addFolder(String name) async {

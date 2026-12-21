@@ -1,6 +1,7 @@
 // Small Markdown parser + Flutter renderer (GFM subset: headings, lists,
 // task lists, tables, code, quotes, rules, links, images, #tags, ==mark==).
 import 'package:flutter/gestures.dart';
+import 'fonts.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -166,12 +167,12 @@ class MdStyle {
   final TextStyle base;
   final Color accent, muted, codeBg, border, mark;
   MdStyle({required this.base, required this.accent, required this.muted, required this.codeBg, required this.border, required this.mark});
-  factory MdStyle.of(BuildContext context, double fontSize) {
+  factory MdStyle.of(BuildContext context, double fontSize, {String? font, double height = 1.65}) {
     final t = Theme.of(context);
     final cs = t.colorScheme;
     final dark = t.brightness == Brightness.dark;
     return MdStyle(
-      base: TextStyle(fontSize: fontSize, height: 1.65, color: cs.onSurface),
+      base: fontStyleOf(font, size: fontSize, height: height, color: cs.onSurface),
       accent: cs.primary,
       muted: cs.onSurface.withValues(alpha: .62),
       codeBg: dark ? const Color(0xFF25262B) : const Color(0xFFF2F1EE),
@@ -191,11 +192,13 @@ class MarkdownView extends StatelessWidget {
   final EdgeInsets padding;
   final ScrollController? controller;
   final bool scroll;
-  const MarkdownView({super.key, required this.source, this.fontSize = 16, this.onToggleTask, this.onTag, this.onLink, this.imageBuilder, this.padding = const EdgeInsets.fromLTRB(26, 18, 26, 200), this.controller, this.scroll = true});
+  final String? font;
+  final double lineHeight;
+  const MarkdownView({super.key, required this.source, this.fontSize = 16, this.font, this.lineHeight = 1.65, this.onToggleTask, this.onTag, this.onLink, this.imageBuilder, this.padding = const EdgeInsets.fromLTRB(26, 18, 26, 200), this.controller, this.scroll = true});
 
   @override
   Widget build(BuildContext context) {
-    final st = MdStyle.of(context, fontSize);
+    final st = MdStyle.of(context, fontSize, font: font, height: lineHeight);
     final blocks = parseMarkdown(source);
     final children = blocks.isEmpty
         ? [Text('Nothing to preview yet.', style: st.base.copyWith(color: st.muted))]
@@ -297,7 +300,7 @@ class MarkdownView extends StatelessWidget {
               if (it.task != null) {
                 lead = SizedBox(
                   width: 28,
-                  height: st.base.fontSize! * 1.65,
+                  height: st.base.fontSize! * (st.base.height ?? 1.65),
                   child: Checkbox(
                     value: it.task,
                     visualDensity: VisualDensity.compact,
@@ -379,3 +382,22 @@ String toggleTaskLine(String src, int line) {
   L[line] = L[line].replaceFirstMapped(RegExp(r'^(\s*([-*+]|\d+[.)])\s+)\[([ xX])\]'), (m) => '${m.group(1)}${m.group(3) == ' ' ? '[x]' : '[ ]'}');
   return L.join('\n');
 }
+
+
+/// Note text for putting on a canvas page: Markdown marks removed, lists and
+/// checkboxes kept as bullets.
+String markdownForCanvas(String md) => md
+    .replaceAll(RegExp(r'```[\s\S]*?```'), '')
+    .replaceAll(RegExp(r'^#{1,6}\s+', multiLine: true), '')
+    .replaceAllMapped(RegExp(r'^(\s*)[-*+]\s+\[[xX]\]\s*', multiLine: true), (m) => '${m[1]}☑ ')
+    .replaceAllMapped(RegExp(r'^(\s*)[-*+]\s+\[ \]\s*', multiLine: true), (m) => '${m[1]}☐ ')
+    .replaceAllMapped(RegExp(r'^(\s*)[-*+]\s+', multiLine: true), (m) => '${m[1]}• ')
+    .replaceAll(RegExp(r'^>\s?', multiLine: true), '')
+    .replaceAll(RegExp(r'\*\*|__|~~|==|`'), '')
+    .replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), '')
+    .replaceAllMapped(RegExp(r'\[([^\]]+)\]\([^)]+\)'), (m) => m[1]!)
+    .replaceAll(RegExp(r'^\|?\s*:?-{2,}.*$', multiLine: true), '')
+    .replaceAll(RegExp(r'^\s*-{3,}\s*$', multiLine: true), '')
+    .replaceAll('|', '  ')
+    .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+    .trim();
