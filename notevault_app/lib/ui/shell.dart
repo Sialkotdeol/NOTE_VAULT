@@ -34,7 +34,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s != AppLifecycleState.resumed) AppScope.read(context).flush();
+    final st = AppScope.read(context);
+    if (s == AppLifecycleState.resumed) {
+      st.scheduleAutoSync(Duration.zero);
+    } else if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden) {
+      st.flush().then((_) => st.scheduleAutoSync(Duration.zero));
+    } else {
+      st.flush();
+    }
   }
 
   Map<ShortcutActivator, VoidCallback> _shortcuts(AppState st) {
@@ -80,7 +87,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // the whole screen, with a back arrow to return home.
     Widget body;
     if (note != null) {
-      body = EditorPane(key: ValueKey(note.id), note: note);
+      // ObjectKey: a newer copy of this note arriving from sync rebuilds the editor.
+      body = EditorPane(key: ObjectKey(note), note: note);
     } else if (wide) {
       body = Row(children: [const SizedBox(width: 248, child: Sidebar()), const VerticalDivider(width: 1), const Expanded(child: NoteList())]);
     } else {

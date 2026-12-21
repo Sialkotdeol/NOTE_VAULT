@@ -344,10 +344,10 @@ class AiSettings {
 }
 
 class SyncSettings {
-  String provider, gistToken, gistId, davUrl, davUser, davPass, passphrase, lastRemoteHash, lastLocalHash;
-  bool encrypt;
+  String provider, gistToken, gistId, davUrl, davUser, davPass, passphrase, lastRemoteHash, lastLocalHash, gdriveRefresh;
+  bool encrypt, gdriveConnected;
   int lastSyncAt;
-  SyncSettings({this.provider = 'none', this.gistToken = '', this.gistId = '', this.davUrl = '', this.davUser = '', this.davPass = '', this.passphrase = '', this.lastRemoteHash = '', this.lastLocalHash = '', this.encrypt = false, this.lastSyncAt = 0});
+  SyncSettings({this.provider = 'none', this.gistToken = '', this.gistId = '', this.davUrl = '', this.davUser = '', this.davPass = '', this.passphrase = '', this.lastRemoteHash = '', this.lastLocalHash = '', this.encrypt = false, this.lastSyncAt = 0, this.gdriveRefresh = '', this.gdriveConnected = false});
   factory SyncSettings.fromJson(Map<String, dynamic> j) => SyncSettings(
         provider: j['provider'] ?? 'none',
         gistToken: j['gistToken'] ?? '',
@@ -360,10 +360,13 @@ class SyncSettings {
         lastLocalHash: j['lastLocalHash'] ?? '',
         encrypt: j['encrypt'] == true,
         lastSyncAt: _i(j['lastSyncAt']),
+        gdriveRefresh: j['gdriveRefresh'] ?? '',
+        gdriveConnected: j['gdriveConnected'] == true,
       );
   Map<String, dynamic> toJson() => {
         'provider': provider, 'gistToken': gistToken, 'gistId': gistId, 'davUrl': davUrl, 'davUser': davUser, 'davPass': davPass,
         'passphrase': passphrase, 'lastRemoteHash': lastRemoteHash, 'lastLocalHash': lastLocalHash, 'encrypt': encrypt, 'lastSyncAt': lastSyncAt,
+        'gdriveRefresh': gdriveRefresh, 'gdriveConnected': gdriveConnected,
       };
 }
 

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../gdrive.dart';
 import '../exercise.dart';
 import '../markdown.dart';
 import '../models.dart';
@@ -533,10 +534,12 @@ Future<void> showBackup(BuildContext context) {
                 child: DropdownButton<String>(
                   isExpanded: true,
                   value: sc.provider,
-                  items: const [DropdownMenuItem(value: 'none', child: Text('Off')), DropdownMenuItem(value: 'gist', child: Text('GitHub Gist (free GitHub account)')), DropdownMenuItem(value: 'webdav', child: Text('WebDAV (Nextcloud, Koofr, self-hosted…)'))],
+                  items: const [DropdownMenuItem(value: 'none', child: Text('Off')), DropdownMenuItem(value: 'gdrive', child: Text('Google Drive (automatic)')), DropdownMenuItem(value: 'gist', child: Text('GitHub Gist (free GitHub account)')), DropdownMenuItem(value: 'webdav', child: Text('WebDAV (Nextcloud, Koofr, self-hosted…)'))],
                   onChanged: (v) => set(() {
                     sc.provider = v!;
+                    if (v == 'gdrive') sc.encrypt = true;
                     save();
+                    st.startAutoSync();
                   }),
                 ),
               ),
@@ -566,7 +569,50 @@ Future<void> showBackup(BuildContext context) {
                 save();
               }),
             ],
-            if (sc.provider != 'none') ...[
+            if (sc.provider == 'gdrive') ...[
+              if (!GDrive.configured)
+                const Hint('Google sign-in is not set up in this build yet: the Google client IDs go in lib/google_config.dart (see GOOGLE_DRIVE_SETUP.md).'),
+              TextField(controller: ph, obscureText: true, decoration: const InputDecoration(labelText: 'Sync passphrase (same on every device)'), onChanged: (v) {
+                sc.passphrase = v;
+                save();
+                st.scheduleAutoSync();
+              }),
+              const Hint('Notes are encrypted with this passphrase before they leave the device, so Google only stores scrambled data. Use the same passphrase on every device. If you forget it, the Drive copy cannot be opened (the notes on your devices are unaffected).'),
+              Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                if (!sc.gdriveConnected)
+                  FilledButton.icon(
+                    onPressed: GDrive.configured && !st.syncBusy
+                        ? () async {
+                            try {
+                              await st.connectDrive();
+                              if (context.mounted) toast(context, 'Connected to Google Drive ✓');
+                            } catch (e) {
+                              if (context.mounted) toast(context, e.toString().replaceFirst('Exception: ', ''), error: true, ms: 5000);
+                            }
+                          }
+                        : null,
+                    icon: const Icon(Icons.login, size: 18),
+                    label: const Text('Connect Google Drive'),
+                  )
+                else ...[
+                  FilledButton.icon(
+                    onPressed: st.syncBusy
+                        ? null
+                        : () async {
+                            final m = await st.autoSync();
+                            if (context.mounted) toast(context, m, error: st.syncError.isNotEmpty);
+                          },
+                    icon: const Icon(Icons.sync, size: 18),
+                    label: const Text('Sync now'),
+                  ),
+                  OutlinedButton(onPressed: st.syncBusy ? null : () => st.disconnectDrive(), child: const Text('Disconnect')),
+                ],
+                Hint(st.syncBusy ? st.syncMessage : (sc.lastSyncAt > 0 ? 'Last synced ${fmtDate(sc.lastSyncAt, long: true)}' : 'Never synced')),
+              ]),
+              if (st.syncError.isNotEmpty) Text(st.syncError, style: TextStyle(color: Theme.of(c).colorScheme.error)),
+              const Hint('Syncs by itself: when the app opens, a few seconds after you edit, every minute while it is open, and when you switch away. Notes live in a hidden NoteVault folder in your Google Drive that other apps cannot see. If one note is edited on two devices, the newest edit wins.'),
+            ],
+            if (sc.provider == 'gist' || sc.provider == 'webdav') ...[
               SwitchListTile(contentPadding: EdgeInsets.zero, value: sc.encrypt, onChanged: (v) => set(() {
                     sc.encrypt = v;
                     save();

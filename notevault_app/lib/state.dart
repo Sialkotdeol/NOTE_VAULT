@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import 'handwriting.dart';
 import 'exercise.dart';
+import 'gdrive.dart';
 import 'models.dart';
 import 'services.dart';
 import 'storage/store.dart';
@@ -65,6 +66,7 @@ class AppState extends ChangeNotifier {
     }
     loaded = true;
     notifyListeners();
+    startAutoSync();
   }
 
   // ------------------------------------------------------------ queries
@@ -189,6 +191,7 @@ class AppState extends ChangeNotifier {
     }
     saveState = 'Saved';
     notifyListeners();
+    scheduleAutoSync();
   }
 
   Future<void> saveNow(Note n, {bool bumpTime = true}) async {
@@ -563,7 +566,141 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  // ------------------------------------------------------------ Google Drive auto-sync
+  late GDrive drive = GDrive(() => settings.sync, saveSettings);
+  Timer? _autoTimer, _autoTick;
+  bool _autoAgain = false;
+
+  /// Shown under Backup & Sync; empty when all is well.
+  String syncError = '';
+
+  bool get autoSyncOn => sc.provider == 'gdrive' && sc.gdriveConnected;
+
+  /// Starts (or stops) the background loop that matches the current settings.
+  void startAutoSync() {
+    _autoTick?.cancel();
+    _autoTimer?.cancel();
+    if (!autoSyncOn) return;
+    _autoTick = Timer.periodic(const Duration(seconds: 60), (_) => autoSync());
+    scheduleAutoSync(Duration.zero);
+  }
+
+  /// Syncs a few seconds after the last change, so a burst of typing is one upload.
+  void scheduleAutoSync([Duration delay = const Duration(seconds: 4)]) {
+    if (!autoSyncOn) return;
+    _autoTimer?.cancel();
+    _autoTimer = Timer(delay, autoSync);
+  }
+
+  Future<void> connectDrive() async {
+    await drive.connect();
+    sc.provider = 'gdrive';
+    sc.encrypt = true;
+    sc.lastRemoteHash = '';
+    sc.lastLocalHash = '';
+    syncError = '';
+    await saveSettings();
+    startAutoSync();
+    notifyListeners();
+  }
+
+  Future<void> disconnectDrive() async {
+    _autoTick?.cancel();
+    _autoTimer?.cancel();
+    await drive.disconnect();
+    sc.lastRemoteHash = '';
+    sc.lastLocalHash = '';
+    syncError = '';
+    await saveSettings();
+    notifyListeners();
+  }
+
+  /// Merges the Drive copy into this device and uploads the result, without
+  /// asking anything: the newest edit of each note wins, deletions carry over.
+  /// Returns a message for a manual "Sync now".
+  Future<String> autoSync() async {
+    if (!autoSyncOn) return 'Google Drive is not connected';
+    if (syncBusy) {
+      _autoAgain = true;
+      return 'Sync already running';
+    }
+    if (sc.encrypt && sc.passphrase.isEmpty) {
+      syncError = 'Enter your sync passphrase to start syncing';
+      notifyListeners();
+      return syncError;
+    }
+    syncBusy = true;
+    syncMessage = 'Syncing with Google Drive…';
+    notifyListeners();
+    try {
+      await flush();
+      _autoTimer?.cancel(); // the flush above would only schedule this same sync again
+      final firstSync = sc.lastRemoteHash.isEmpty;
+      final localChanged = sc.lastLocalHash.isEmpty || await localHash() != sc.lastLocalHash;
+      var remote = await drive.find(syncFile);
+      var uploaded = false;
+      for (var round = 0; round < 3; round++) {
+        if (remote != null && remote.md5 != sc.lastRemoteHash) {
+          final d = await _parseRemote(await drive.download(remote.id), (_) async => null);
+          if (firstSync) await _dropUntouchedWelcome();
+          await applyData(d, 'merge');
+        }
+        // Upload only when this device has something the cloud copy lacks.
+        if (remote != null && !localChanged) break;
+        // Someone else may have uploaded while this device was merging: merge that first.
+        final again = await drive.find(syncFile);
+        if (again?.md5 != remote?.md5) {
+          remote = again;
+          continue;
+        }
+        var text = jsonEncode(await exportData());
+        if (sc.encrypt) text = await Vault.encrypt(text, sc.passphrase);
+        remote = await drive.upload(syncFile, remote?.id, text);
+        uploaded = true;
+        break;
+      }
+      if (remote != null) sc.lastRemoteHash = remote.md5;
+      sc.lastLocalHash = await localHash();
+      sc.lastSyncAt = nowMs();
+      syncError = '';
+      await saveSettings();
+      return uploaded ? 'Synced with Google Drive ✓' : 'Up to date ✓';
+    } on NeedsSignIn {
+      syncError = 'Google Drive needs you to sign in again (tap Connect)';
+      sc.gdriveConnected = false;
+      await saveSettings();
+      return syncError;
+    } on _Cancelled {
+      syncError = 'Enter your sync passphrase to start syncing';
+      return syncError;
+    } catch (e) {
+      var m = e.toString().replaceFirst('Exception: ', '');
+      if (m.startsWith('Wrong password')) m = 'Wrong sync passphrase: use the same one as your other devices';
+      if (m.contains('SocketException') || m.contains('ClientException') || m.contains('Failed host lookup')) m = 'Offline: will sync when you are back online';
+      syncError = m;
+      return m;
+    } finally {
+      syncBusy = false;
+      syncMessage = '';
+      notifyListeners();
+      if (_autoAgain) {
+        _autoAgain = false;
+        scheduleAutoSync(const Duration(seconds: 1));
+      }
+    }
+  }
+
+  /// A new device's welcome note would otherwise be copied to every device.
+  Future<void> _dropUntouchedWelcome() async {
+    for (final n in notes.values.where((n) => n.welcome && n.updatedAt <= n.createdAt + 1000).toList()) {
+      notes.remove(n.id);
+      await store.deleteNote(n.id);
+    }
+  }
+
   Future<void> wipe() async {
+    _autoTick?.cancel();
+    _autoTimer?.cancel();
     await store.wipe();
     notes.clear();
     folders = [];

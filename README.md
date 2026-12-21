@@ -35,7 +35,9 @@ Each browser/device keeps its own local database. To move notes between devices,
 
 ## Cloud sync (optional, free)
 
-Use **Push** to upload and **Pull** to download; nothing syncs automatically. If both sides changed since the last sync, you get a conflict warning and can choose Merge, Overwrite remote, or Replace local.
+**Google Drive (automatic):** connect once on each device and notes sync on their own across Android, Windows and iPhone (web version on GitHub Pages). They're encrypted with your passphrase and stored in a hidden app folder in your Drive. Setup: [GOOGLE_DRIVE_SETUP.md](GOOGLE_DRIVE_SETUP.md).
+
+**GitHub Gist and WebDAV (manual):** use **Push** to upload and **Pull** to download. If both sides changed since the last sync, you get a conflict warning and can choose Merge, Overwrite remote, or Replace local.
 
 - **GitHub Gist:** create a fine-grained or classic token with only the **gist** permission, and paste it on every device. NoteVault creates or finds its secret gist (`notevault.json`). Secret gists are unlisted, not private, so turn on **End-to-end encrypt** and use the same passphrase on each device.
 - **WebDAV** (Nextcloud, Koofr, etc.): enter the full URL of a `notevault.json` file. The server must allow browser (CORS) requests.

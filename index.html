@@ -608,7 +608,7 @@ const DB = {
 const DEFAULT_SETTINGS = {
   theme: 'system', editorMode: 'split', fontSize: 16, spellcheck: true, fingerDraw: true,
   ai: { enabled: false, provider: 'gemini', key: '', model: '', visionModel: '', baseUrl: '' },
-  sync: { provider: 'none', gistToken: '', gistId: '', davUrl: '', davUser: '', davPass: '', encrypt: false, passphrase: '', lastSyncAt: 0, lastRemoteHash: '', lastLocalHash: '' }
+  sync: { provider: 'none', gistToken: '', gistId: '', davUrl: '', davUser: '', davPass: '', encrypt: false, passphrase: '', lastSyncAt: 0, lastRemoteHash: '', lastLocalHash: '', gdriveConnected: false, gdriveEmail: '' }
 };
 const S = {
   notes: new Map(), folders: [], settings: structuredClone(DEFAULT_SETTINGS), tombstones: {},
@@ -636,6 +636,7 @@ async function persistNote(n, touch = true) {
   if (touch) n.updatedAt = now();
   S.notes.set(n.id, n);
   await DB.put('notes', n);
+  GD.soon();
 }
 let mdPending = null, mdTimer = 0;
 function saveNoteSoon(n) { if (mdPending && mdPending !== n) flushMd(); mdPending = n; clearTimeout(mdTimer); mdTimer = setTimeout(flushMd, 450); }
@@ -1923,6 +1924,7 @@ function validateData(d) {
 }
 async function applyData(d, mode) {
   d = validateData(d); await flushCurrent();
+  const replaced = new Set();
   if (mode === 'overwrite') {
     await DB.clear('notes'); await DB.clear('folders'); await DB.clear('files');
     S.notes.clear(); S.folders = []; S.tombstones = { ...d.tombstones };
@@ -1932,7 +1934,7 @@ async function applyData(d, mode) {
   } else {
     S.tombstones = { ...d.tombstones, ...S.tombstones };
     for (const [id, t] of Object.entries(d.tombstones)) S.tombstones[id] = Math.max(t, S.tombstones[id] || 0);
-    for (const n of d.notes) { const l = S.notes.get(n.id); if (!l || n.updatedAt > l.updatedAt) S.notes.set(n.id, n); }
+    for (const n of d.notes) { const l = S.notes.get(n.id); if (!l || n.updatedAt > l.updatedAt) { S.notes.set(n.id, n); if (l) replaced.add(n.id); } }
     for (const f of d.folders) { const i = S.folders.findIndex(x => x.id === f.id); if (i < 0) S.folders.push(f); else if ((f.updatedAt || 0) > (S.folders[i].updatedAt || 0)) S.folders[i] = f; }
     for (const [id, t] of Object.entries(S.tombstones)) { const n = S.notes.get(id); if (n && n.updatedAt <= t) { S.notes.delete(id); await DB.del('notes', id); } }
     if (d.hwProfile) { const P = HW.profile; for (const [c, vs] of Object.entries(d.hwProfile.glyphs || {})) if (!P.glyphs[c]?.length) P.glyphs[c] = vs; if (!Object.keys(P.glyphs).length) P.traits = { ...P.traits, ...d.hwProfile.traits }; await HW.save(); }
@@ -1940,7 +1942,8 @@ async function applyData(d, mode) {
   await DB.putMany('notes', [...S.notes.values()]); await DB.putMany('folders', S.folders); await DB.put('meta', S.tombstones, 'tombstones');
   const have = new Set((await DB.all('files')).map(f => f.id));
   for (const f of d.files) if (!have.has(f.id) && f.data) await DB.put('files', { id: f.id, name: f.name, type: f.type, createdAt: f.createdAt, blob: await dataURLToBlob(f.data) });
-  if (S.currentId && !S.notes.has(S.currentId)) closeEditor(); else if (S.currentId) openNote(S.currentId);
+  // Reopen the note being edited only if a newer copy replaced it (auto-sync must not move the cursor).
+  if (S.currentId && !S.notes.has(S.currentId)) closeEditor(); else if (S.currentId && (mode === 'overwrite' || replaced.has(S.currentId))) openNote(S.currentId);
   renderSidebar(); renderList();
 }
 async function exportJSON() { const d = await exportData(); download(`notevault-backup-${todayISO()}.json`, JSON.stringify(d), 'application/json'); toast(`Exported ${d.notes.length} notes`, 'ok'); }
@@ -2085,6 +2088,149 @@ function setSyncState(kind, msg) {
   else if (kind === 'err') e.innerHTML = `<span class="pill warn">Error</span> ${esc(msg)}`;
   else e.innerHTML = c.lastSyncAt ? `<span class="pill ok">Last synced ${fmtDate(c.lastSyncAt, true)}</span>` : '<span class="pill">Never synced</span>';
 }
+/* =====================================================================
+   Google Drive — automatic, end-to-end encrypted sync to the hidden
+   appDataFolder. Sign-in is Google's redirect flow (works in an iOS
+   Home Screen app, where pop-ups do not); tokens last an hour and are
+   renewed by a silent redirect while the app is idle or reopened.
+   ===================================================================== */
+const GOOGLE_WEB_CLIENT_ID = ''; // "Web application" OAuth client ID — see GOOGLE_DRIVE_SETUP.md
+const GD = {
+  scope: 'https://www.googleapis.com/auth/drive.appdata',
+  api: 'https://www.googleapis.com/drive/v3', up: 'https://www.googleapis.com/upload/drive/v3/files',
+  get c() { return S.settings.sync; },
+  get on() { return this.c.provider === 'gdrive' && this.c.gdriveConnected; },
+  busy: false, again: false, timer: 0, state: ['', ''], lastInput: Date.now(),
+  redirectUri() { return location.origin + location.pathname.replace(/index\.html$/, ''); },
+  tok() { try { return JSON.parse(localStorage.getItem('nv.gdtok') || 'null'); } catch { return null; } },
+  tokenOk() { const t = this.tok(); return !!t && t.exp > Date.now() + 60000; },
+  nonce() { const a = new Uint8Array(16); crypto.getRandomValues(a); return [...a].map(b => b.toString(16).padStart(2, '0')).join(''); },
+  async signIn(silent) {
+    if (!GOOGLE_WEB_CLIENT_ID) { toast('Google Drive sign-in is not set up in this copy of NoteVault yet', 'err', 5000); return; }
+    await flushCurrent();
+    const nonce = this.nonce();
+    sessionStorage.setItem('nv.gdstate', JSON.stringify({ nonce, silent, note: S.currentId }));
+    if (silent) sessionStorage.setItem('nv.gdsilentAt', String(Date.now()));
+    const p = new URLSearchParams({ client_id: GOOGLE_WEB_CLIENT_ID, redirect_uri: this.redirectUri(), response_type: 'token', scope: this.scope, state: nonce, include_granted_scopes: 'true' });
+    if (silent) p.set('prompt', 'none');
+    if (this.c.gdriveEmail) p.set('login_hint', this.c.gdriveEmail);
+    location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + p);
+  },
+  /** Reads the #access_token=… Google sends back; returns what happened, or null. */
+  takeRedirect() {
+    if (!/[#&](access_token|error)=/.test(location.hash)) return null;
+    const h = new URLSearchParams(location.hash.slice(1));
+    history.replaceState(null, '', location.pathname + location.search);
+    let st = null; try { st = JSON.parse(sessionStorage.getItem('nv.gdstate')); } catch { }
+    sessionStorage.removeItem('nv.gdstate');
+    if (!st || h.get('state') !== st.nonce) return { error: 'state_mismatch' };
+    if (h.get('access_token')) {
+      localStorage.setItem('nv.gdtok', JSON.stringify({ t: h.get('access_token'), exp: Date.now() + (+h.get('expires_in') || 3600) * 1000 }));
+      return { ok: true, silent: st.silent, note: st.note };
+    }
+    return { error: h.get('error') || 'unknown', silent: st.silent, note: st.note };
+  },
+  async afterRedirect(back) {
+    const c = this.c;
+    if (back.ok && !back.silent) {
+      c.provider = 'gdrive'; c.gdriveConnected = true; c.encrypt = true; c.lastRemoteHash = ''; c.lastLocalHash = '';
+      try { c.gdriveEmail = (await (await this.req('GET', this.api + '/about?fields=user(emailAddress)')).json()).user?.emailAddress || ''; } catch { }
+      await saveSettings(); toast('Connected to Google Drive ✓', 'ok');
+    } else if (back.error && !back.silent) toast(back.error === 'access_denied' ? 'Google sign-in was cancelled' : 'Google sign-in failed (' + back.error + ')', 'err', 5000);
+    else if (back.error) this.status('err', 'Google Drive needs you to sign in again (Backup & Sync → Connect)');
+  },
+  async disconnect() {
+    const t = this.tok(); localStorage.removeItem('nv.gdtok');
+    if (t) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t.t), { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }).catch(() => { });
+    Object.assign(this.c, { gdriveConnected: false, gdriveEmail: '', lastRemoteHash: '', lastLocalHash: '' }); await saveSettings(); this.status('', '');
+  },
+  async req(method, url, { headers = {}, body } = {}) {
+    if (!this.tokenOk()) throw Object.assign(new Error('Google sign-in expired'), { signin: true });
+    const r = await fetch(url, { method, headers: { ...headers, Authorization: 'Bearer ' + this.tok().t }, body, cache: 'no-store' });
+    if (r.status === 401) { localStorage.removeItem('nv.gdtok'); throw Object.assign(new Error('Google sign-in expired'), { signin: true }); }
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error('Google Drive: ' + (j.error?.message || 'HTTP ' + r.status)); }
+    return r;
+  },
+  async find() {
+    const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name = '${SYNC_FILE}' and trashed = false`, fields: 'files(id,md5Checksum)', orderBy: 'modifiedTime desc' });
+    const f = (await (await this.req('GET', this.api + '/files?' + q)).json()).files?.[0];
+    return f ? { id: f.id, md5: f.md5Checksum || '' } : null;
+  },
+  async download(id) { return (await this.req('GET', `${this.api}/files/${id}?alt=media`)).text(); },
+  async upload(id, text) {
+    let r;
+    if (id) r = await this.req('PATCH', `${this.up}/${id}?uploadType=media&fields=id,md5Checksum`, { headers: { 'Content-Type': 'application/json' }, body: text });
+    else {
+      const b = 'notevault-boundary-7d1f3a', meta = JSON.stringify({ name: SYNC_FILE, parents: ['appDataFolder'], mimeType: 'application/json' });
+      r = await this.req('POST', `${this.up}?uploadType=multipart&fields=id,md5Checksum`, { headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body: `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${text}\r\n--${b}--` });
+    }
+    const j = await r.json(); return { id: j.id, md5: j.md5Checksum || '' };
+  },
+  status(kind, msg) {
+    this.state = [kind, msg]; const e = $('#gdState'); if (!e) return; const c = this.c;
+    if (kind === 'working') e.innerHTML = `<span class="spin"></span> ${esc(msg)}`;
+    else if (kind === 'err') e.innerHTML = `<span class="pill warn">${esc(msg)}</span>`;
+    else e.innerHTML = c.lastSyncAt ? `<span class="pill ok">Last synced ${fmtDate(c.lastSyncAt, true)}</span>` : '<span class="pill">Never synced</span>';
+  },
+  soon(ms = 4000) { if (!this.on) return; clearTimeout(this.timer); this.timer = setTimeout(() => this.sync(), ms); },
+  /** The new device's own welcome note would otherwise be copied everywhere. */
+  async dropWelcome() { for (const n of [...S.notes.values()]) if (n.welcome && n.updatedAt <= n.createdAt + 1000) { S.notes.delete(n.id); await DB.del('notes', n.id); } },
+  /** Merge the Drive copy in, upload the result; never asks anything (newest edit of each note wins). */
+  async sync(manual = false) {
+    if (!this.on) return;
+    if (this.busy) { this.again = true; return; }
+    const c = this.c;
+    if (!c.passphrase) { this.status('err', 'Enter your sync passphrase to start syncing'); return; }
+    if (!this.tokenOk()) { this.renew(manual); return; }
+    if (!navigator.onLine) { this.status('err', 'Offline: will sync when you are back online'); return; }
+    this.busy = true; this.status('working', 'Syncing with Google Drive…');
+    try {
+      await flushCurrent(); clearTimeout(this.timer);
+      const first = !c.lastRemoteHash;
+      const localChanged = !c.lastLocalHash || (await Sync.localHash()) !== c.lastLocalHash;
+      let remote = await this.find(), uploaded = false;
+      for (let round = 0; round < 3; round++) {
+        if (remote && remote.md5 !== c.lastRemoteHash) {
+          const d = await Sync.parse(await this.download(remote.id));
+          if (first) await this.dropWelcome();
+          await applyData(d, 'merge');
+        }
+        if (remote && !localChanged) break; // nothing here that the cloud lacks
+        const again = await this.find(); // someone else may have uploaded meanwhile: merge that first
+        if ((again && again.md5) !== (remote && remote.md5)) { remote = again; continue; }
+        remote = await this.upload(remote?.id, await encryptString(JSON.stringify(await exportData()), c.passphrase));
+        uploaded = true; break;
+      }
+      if (remote) c.lastRemoteHash = remote.md5;
+      c.lastLocalHash = await Sync.localHash(); c.lastSyncAt = now(); await saveSettings();
+      this.status('ok'); if (manual) toast(uploaded ? 'Synced with Google Drive ✓' : 'Up to date ✓', 'ok');
+    } catch (e) {
+      let m = e.message || String(e);
+      if (e.signin) { this.busy = false; this.renew(manual); return; }
+      if (m.startsWith('Wrong password')) m = 'Wrong sync passphrase: use the same one as your other devices';
+      else if (m.includes('Failed to fetch') || m.includes('NetworkError') || m.includes('Load failed')) m = 'Offline: will sync when you are back online';
+      this.status('err', m); if (manual) toast(m, 'err', 5000);
+    } finally {
+      this.busy = false;
+      if (this.again) { this.again = false; this.soon(1000); }
+    }
+  },
+  /** Gets a fresh token: a silent round trip to Google when the user is not busy (at most every 10 min). */
+  renew(manual) {
+    const last = +sessionStorage.getItem('nv.gdsilentAt') || 0;
+    if (manual) return this.signIn(Date.now() - last > 600000);
+    if (Date.now() - last < 600000) { this.status('err', 'Google Drive needs you to sign in again (Backup & Sync → Connect)'); return; }
+    if (document.hidden || topModal() || Date.now() - this.lastInput < 15000) { this.status('err', 'Reconnecting to Google Drive when idle…'); return; }
+    this.signIn(true);
+  },
+  start() {
+    ['keydown', 'pointerdown', 'wheel'].forEach(t => document.addEventListener(t, () => { this.lastInput = Date.now(); }, { capture: true, passive: true }));
+    document.addEventListener('visibilitychange', () => { if (!this.on) return; if (document.hidden) flushCurrent().then(() => this.tokenOk() && this.sync()); else this.soon(300); });
+    window.addEventListener('online', () => this.soon(500));
+    setInterval(() => { if (this.on && !document.hidden) this.sync(); }, 60000);
+    this.soon(800);
+  }
+};
 async function openBackup() {
   const c = S.settings.sync; const n = cur();
   const est = navigator.storage?.estimate ? await navigator.storage.estimate().catch(() => null) : null;
@@ -2097,7 +2243,14 @@ async function openBackup() {
       <div class="box"><h4>${icon('file')} Single note</h4>
         <div class="row">${n ? (n.type === 'canvas' ? `<button class="btn" data-exp="png">Page as PNG</button><button class="btn" data-exp="pdf">All pages as PDF</button>` : `<button class="btn" data-exp="md">Export .md</button><button class="btn" data-exp="txt">Export .txt</button>`) : '<span class="hint">Open a note to export it.</span>'}<button class="btn" id="bkImpMd">Import .md / .txt files…</button></div></div>
       <div class="box"><h4>${icon('cloud')} Cloud sync <span class="pill">optional · free</span></h4>
-        <div class="field"><span>Provider</span><select id="syProv"><option value="none">Off</option><option value="gist">GitHub Gist (free GitHub account)</option><option value="webdav">WebDAV (Nextcloud, Koofr, self-hosted…)</option></select></div>
+        <div class="field"><span>Provider</span><select id="syProv"><option value="none">Off</option><option value="gdrive">Google Drive (automatic)</option><option value="gist">GitHub Gist (free GitHub account)</option><option value="webdav">WebDAV (Nextcloud, Koofr, self-hosted…)</option></select></div>
+        <div id="syGd">
+          ${GOOGLE_WEB_CLIENT_ID ? '' : '<div class="hint"><span class="pill warn">Not set up yet</span> The Google client ID still has to be added to this copy of NoteVault (see GOOGLE_DRIVE_SETUP.md).</div>'}
+          <label class="field"><span>Sync passphrase (same on every device)</span><input type="password" id="syGdPh" autocomplete="new-password" placeholder="required: encrypts your notes before upload"></label>
+          <div class="row"><button class="btn primary" id="gdConnect">${icon('cloud')} Connect Google Drive</button><button class="btn primary" id="gdNow">Sync now</button><button class="btn" id="gdOff">Disconnect</button><span id="gdState" class="hint"></span></div>
+          <div class="hint" id="gdWho"></div>
+          <div class="hint">Syncs by itself: when NoteVault opens, a few seconds after you edit, every minute while it is open and when you switch away. Notes are encrypted with your passphrase, then kept in a hidden NoteVault folder in your Google Drive that other apps cannot see. If one note is edited on two devices, the newest edit wins. Forgot the passphrase? The Drive copy cannot be opened, but the notes on your devices are unaffected.</div>
+        </div>
         <div id="syGist" class="grid2">
           <label class="field"><span>Personal access token (gist scope)</span><input type="password" id="syTok" autocomplete="off" placeholder="github_pat_… or ghp_…"></label>
           <label class="field"><span>Gist ID (auto-filled)</span><input type="text" id="syGid" autocomplete="off" placeholder="found or created on first sync"></label>
@@ -2127,7 +2280,22 @@ async function openBackup() {
   const f = { syProv: 'provider', syTok: 'gistToken', syGid: 'gistId', syUrl: 'davUrl', syUser: 'davUser', syPass: 'davPass', syPh: 'passphrase' };
   for (const [id, k] of Object.entries(f)) { const e = $('#' + id, m); e.value = c[k] || ''; e.oninput = e.onchange = () => { c[k] = e.value.trim(); saveSettings(); vis(); }; }
   $('#syEnc', m).checked = !!c.encrypt; $('#syEnc', m).onchange = e => { c.encrypt = e.target.checked; saveSettings(); vis(); };
-  const vis = () => { $('#syGist', m).style.display = c.provider === 'gist' ? '' : 'none'; $('#syDav', m).style.display = c.provider === 'webdav' ? '' : 'none'; $('#syCommon', m).style.display = c.provider === 'none' ? 'none' : ''; $('#syPassRow', m).style.display = c.encrypt ? '' : 'none'; $('#syPull', m).disabled = $('#syPush', m).disabled = c.provider === 'none'; };
+  $('#syGdPh', m).value = c.passphrase || ''; $('#syGdPh', m).oninput = e => { c.passphrase = e.target.value; c.encrypt = true; saveSettings(); GD.soon(); };
+  $('#gdConnect', m).onclick = () => { c.provider = 'gdrive'; c.encrypt = true; saveSettings().then(() => GD.signIn(false)); };
+  $('#gdNow', m).onclick = () => GD.sync(true);
+  $('#gdOff', m).onclick = async () => { await GD.disconnect(); vis(); };
+  const vis = () => {
+    const gd = c.provider === 'gdrive', classic = c.provider === 'gist' || c.provider === 'webdav';
+    if (gd) c.encrypt = true;
+    $('#syGd', m).style.display = gd ? '' : 'none';
+    $('#gdConnect', m).style.display = c.gdriveConnected ? 'none' : ''; $('#gdConnect', m).disabled = !GOOGLE_WEB_CLIENT_ID;
+    $('#gdNow', m).style.display = $('#gdOff', m).style.display = c.gdriveConnected ? '' : 'none';
+    $('#gdWho', m).textContent = c.gdriveConnected && c.gdriveEmail ? 'Connected as ' + c.gdriveEmail : '';
+    $('#syGist', m).style.display = c.provider === 'gist' ? '' : 'none'; $('#syDav', m).style.display = c.provider === 'webdav' ? '' : 'none';
+    $('#syCommon', m).style.display = classic ? '' : 'none'; $('#syPassRow', m).style.display = c.encrypt ? '' : 'none';
+    $('#syPull', m).parentElement.style.display = $('#syPull', m).parentElement.nextElementSibling.style.display = classic ? '' : 'none';
+    GD.status(...GD.state);
+  };
   $('#syPush', m).onclick = async () => { await Sync.run('push'); $('#syGid', m).value = c.gistId || ''; };
   $('#syPull', m).onclick = async () => { await Sync.run('pull'); $('#syGid', m).value = c.gistId || ''; };
   vis(); setSyncState();
@@ -2527,6 +2695,7 @@ async function init() {
   try { await DB.open(); }
   catch (e) { document.body.innerHTML = `<div style="padding:40px;font-family:sans-serif"><h2>NoteVault can’t open its local database</h2><p>${esc(e?.message || e)}</p><p>Private/incognito windows and some embedded browsers block IndexedDB. Open NoteVault in a normal browser window.</p></div>`; return; }
   S.settings = deepMerge(DEFAULT_SETTINGS, (await DB.get('meta', 'settings')) || {});
+  const gdBack = GD.takeRedirect();
   S.sort = (await DB.get('meta', 'sort')) || 'updated'; $('#sortSel').value = S.sort;
   S.tombstones = (await DB.get('meta', 'tombstones')) || {};
   S.folders = await DB.all('folders');
@@ -2541,7 +2710,10 @@ async function init() {
   }
   renderSidebar(); renderList();
   const first = filteredNotes()[0];
-  if (first && innerWidth > 820) openNote(first.id); else setView('list');
+  if (gdBack?.note && S.notes.has(gdBack.note)) openNote(gdBack.note);
+  else if (first && innerWidth > 820) openNote(first.id); else setView('list');
+  if (gdBack) await GD.afterRedirect(gdBack);
+  GD.start();
   if (matchMedia('(display-mode: standalone)').matches) navigator.storage?.persist?.();
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => { });
 }

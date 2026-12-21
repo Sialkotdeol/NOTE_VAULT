@@ -1,6 +1,6 @@
 // NoteVault service worker — caches the app shell so it opens offline.
 // Notes themselves live in IndexedDB, not here. Bump VERSION to force an update.
-const VERSION = 'notevault-v2';
+const VERSION = 'notevault-v3';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png',
   './fonts/MyHandwritingScript-Light.woff2', './fonts/MyHandwritingScript-Regular.woff2', './fonts/MyHandwritingScript-Bold.woff2'];
 

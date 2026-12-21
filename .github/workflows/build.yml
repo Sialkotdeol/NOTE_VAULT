@@ -8,6 +8,17 @@ on:
   push:
     tags: ['v*']
 
+# The Flutter app lives in notevault_app/; the web app (index.html) is served by GitHub Pages.
+defaults:
+  run:
+    working-directory: notevault_app
+
+# Windows/macOS/Linux sign in to Google Drive with the "Desktop app" client.
+# Its ID is in lib/google_config.dart; add its secret in the repository's
+# Settings → Secrets and variables → Actions as GOOGLE_DESKTOP_CLIENT_SECRET.
+env:
+  DESKTOP_DEFINES: --dart-define=GOOGLE_DESKTOP_CLIENT_SECRET=${{ secrets.GOOGLE_DESKTOP_CLIENT_SECRET }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -32,7 +43,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: NoteVault-android
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: notevault_app/build/app/outputs/flutter-apk/app-release.apk
 
   windows:
     needs: test
@@ -41,11 +52,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
-      - run: flutter build windows --release
+      - run: flutter build windows --release ${{ env.DESKTOP_DEFINES }}
       - uses: actions/upload-artifact@v4
         with:
           name: NoteVault-windows
-          path: build/windows/x64/runner/Release/
+          path: notevault_app/build/windows/x64/runner/Release/
 
   macos:
     needs: test
@@ -54,23 +65,24 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
-      - run: flutter build macos --release
+      - run: flutter build macos --release ${{ env.DESKTOP_DEFINES }}
       - run: cd build/macos/Build/Products/Release && ditto -c -k --keepParent NoteVault.app NoteVault-macos.zip
       - uses: actions/upload-artifact@v4
         with:
           name: NoteVault-macos
-          path: build/macos/Build/Products/Release/NoteVault-macos.zip
+          path: notevault_app/build/macos/Build/Products/Release/NoteVault-macos.zip
 
   linux:
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+      - working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
-      - run: flutter build linux --release
+      - run: flutter build linux --release ${{ env.DESKTOP_DEFINES }}
       - uses: actions/upload-artifact@v4
         with:
           name: NoteVault-linux
-          path: build/linux/x64/release/bundle/
+          path: notevault_app/build/linux/x64/release/bundle/
