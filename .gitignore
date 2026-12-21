@@ -16,3 +16,6 @@ local.properties
 .DS_Store
 *.swp
 *.log
+
+# Downloaded app builds
+*.zip
