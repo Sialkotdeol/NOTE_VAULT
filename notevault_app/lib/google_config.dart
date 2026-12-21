@@ -7,10 +7,10 @@
 library;
 
 /// "Web application" client. Android sign-in also needs it (as serverClientId).
-const googleWebClientId = String.fromEnvironment('GOOGLE_WEB_CLIENT_ID', defaultValue: '');
+const googleWebClientId = String.fromEnvironment('GOOGLE_WEB_CLIENT_ID', defaultValue: '349809751706-g3s7p8js4bat100brg8e1ogg8r7nscod.apps.googleusercontent.com');
 
 /// "Desktop app" client, used on Windows, macOS and Linux.
-const googleDesktopClientId = String.fromEnvironment('GOOGLE_DESKTOP_CLIENT_ID', defaultValue: '');
+const googleDesktopClientId = String.fromEnvironment('GOOGLE_DESKTOP_CLIENT_ID', defaultValue: '349809751706-l8cpai4607djnbhj44jm4au2k6v5jo5p.apps.googleusercontent.com');
 
 /// Google issues a "secret" with desktop clients but treats it as public:
 /// installed apps cannot keep secrets, so the PKCE check protects the sign-in.

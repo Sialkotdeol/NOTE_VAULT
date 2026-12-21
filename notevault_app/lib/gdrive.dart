@@ -47,13 +47,28 @@ class GDrive {
 
   String? _token;
   int _tokenExp = 0;
+  GoogleSignInAccount? _account;
+
+  /// The authorization client for the chosen Google account, so renewing the
+  /// token silently works even with several accounts on the phone.
+  Future<GoogleSignInAuthorizationClient> _client({bool interactive = false}) async {
+    await _ensureInit();
+    final g = GoogleSignIn.instance;
+    if (_account == null && g.supportsAuthenticate()) {
+      try {
+        _account = interactive ? await g.authenticate(scopeHint: [driveScope]) : await g.attemptLightweightAuthentication();
+      } catch (_) {
+        if (interactive) rethrow;
+      }
+    }
+    return _account?.authorizationClient ?? g.authorizationClient;
+  }
 
   /// Interactive: shows Google's account and consent screens.
   Future<void> connect() async {
     if (!configured) throw Exception('Google Drive is not set up in this build yet');
     if (_native) {
-      await _ensureInit();
-      final a = await GoogleSignIn.instance.authorizationClient.authorizeScopes([driveScope]);
+      final a = await (await _client(interactive: true)).authorizeScopes([driveScope]);
       _token = a.accessToken;
       _tokenExp = DateTime.now().millisecondsSinceEpoch + 50 * 60000;
     } else {
@@ -75,6 +90,7 @@ class GDrive {
         await _ensureInit();
         if (t != null) await GoogleSignIn.instance.authorizationClient.clearAuthorizationToken(accessToken: t);
         await GoogleSignIn.instance.disconnect();
+        _account = null;
       } else if (sc.gdriveRefresh.isNotEmpty) {
         await http.post(Uri.parse('https://oauth2.googleapis.com/revoke'), body: {'token': sc.gdriveRefresh});
       }
@@ -93,8 +109,7 @@ class GDrive {
   Future<String> _accessToken() async {
     if (_token != null && DateTime.now().millisecondsSinceEpoch < _tokenExp) return _token!;
     if (_native) {
-      await _ensureInit();
-      final a = await GoogleSignIn.instance.authorizationClient.authorizationForScopes([driveScope]);
+      final a = await (await _client()).authorizationForScopes([driveScope]);
       if (a == null) throw NeedsSignIn();
       _token = a.accessToken;
       _tokenExp = DateTime.now().millisecondsSinceEpoch + 50 * 60000;
